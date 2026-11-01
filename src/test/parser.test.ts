@@ -14,6 +14,7 @@ test('parsePep508: basic == pin', () => {
     assert.deepEqual(r, {
         packageName: 'faker',
         packageWithExtras: 'faker',
+        specifier: '==40.11.1',
         versionSpec: '==',
         currentVersion: '40.11.1',
     });
@@ -24,6 +25,7 @@ test('parsePep508: extras', () => {
     assert.deepEqual(r, {
         packageName: 'fastapi',
         packageWithExtras: 'fastapi[standard]',
+        specifier: '==0.136.1',
         versionSpec: '==',
         currentVersion: '0.136.1',
     });
@@ -34,6 +36,7 @@ test('parsePep508: range specifier', () => {
     assert.deepEqual(r, {
         packageName: 'email-validator',
         packageWithExtras: 'email-validator',
+        specifier: '>=2.3.0',
         versionSpec: '>=',
         currentVersion: '2.3.0',
     });
@@ -44,6 +47,7 @@ test('parsePep508: bare package without version', () => {
     assert.deepEqual(r, {
         packageName: 'requests',
         packageWithExtras: 'requests',
+        specifier: '',
         versionSpec: '',
         currentVersion: '',
     });
@@ -271,4 +275,137 @@ dependencies = ["x==1.0.0", "y==2.0.0"]
 `));
     const r = hasVersionUpdates(before, after);
     assert.equal(r.dependencyChanged, false);
+});
+
+test('parsePep508: several constraints keep the whole specifier and no single version', () => {
+    const r = parsePep508('django>=5, <5.2');
+    assert.deepEqual(r, {
+        packageName: 'django',
+        packageWithExtras: 'django',
+        specifier: '>=5,<5.2',
+        versionSpec: '',
+        currentVersion: '',
+    });
+});
+
+test('parsePep508: a marker is accepted and left out; parentheses too', () => {
+    const marker = parsePep508(`tomli>=2.0; python_version < "3.11"`);
+    assert.equal(marker?.packageName, 'tomli');
+    assert.equal(marker?.specifier, '>=2.0');
+    assert.equal(marker?.currentVersion, '2.0');
+    const bare = parsePep508(`colorama ; sys_platform == "win32"`);
+    assert.equal(bare?.packageName, 'colorama');
+    assert.equal(bare?.specifier, '');
+    const parens = parsePep508('requests (>=2.0, <3)');
+    assert.equal(parens?.specifier, '>=2.0,<3');
+});
+
+test('parseDocument: [tool.uv.sources] entries mark their dependencies', () => {
+    const parsed = parseDocument(`[project]
+name = "demo"
+dependencies = [
+    "requests>=2.28",
+    "My_Lib",
+    "httpx",
+    "torch>=2",
+    "pkg-a",
+    "pkg-b",
+]
+
+[tool.uv.sources]
+my-lib = { workspace = true }
+httpx = { git = "https://github.com/encode/httpx", tag = "0.27.0" }
+torch = { index = "pytorch" }
+pkg-a = { path = "../pkg-a", editable = true }
+pkg-b = [
+    { url = "https://example.com/pkg_b-1.0-py3-none-any.whl", marker = "sys_platform == 'linux'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+`);
+    const byName = new Map(parsed.deps.map(d => [d.packageName, d]));
+    assert.equal(byName.get('requests')?.source, undefined);
+    assert.deepEqual(byName.get('My_Lib')?.source, { kind: 'workspace', detail: '' });
+    assert.deepEqual(byName.get('httpx')?.source, { kind: 'git', detail: 'https://github.com/encode/httpx' });
+    assert.deepEqual(byName.get('torch')?.source, { kind: 'index', detail: 'pytorch' });
+    assert.deepEqual(byName.get('pkg-a')?.source, { kind: 'path', detail: '../pkg-a' });
+    assert.deepEqual(byName.get('pkg-b')?.source, { kind: 'url', detail: 'https://example.com/pkg_b-1.0-py3-none-any.whl' });
+    // An explicit, non-default index is not the project's default index.
+    assert.equal(parsed.defaultIndex, undefined);
+});
+
+test('parseDocument: a non-PyPI default index is reported, a PyPI one is not', () => {
+    const own = parseDocument(`[project]
+name = "demo"
+dependencies = ["requests"]
+
+[[tool.uv.index]]
+name = "internal"
+url = "https://pypi.example.com/simple"
+default = true
+`);
+    assert.equal(own.defaultIndex, 'https://pypi.example.com/simple');
+
+    const legacy = parseDocument(`[project]
+name = "demo"
+dependencies = ["requests"]
+
+[tool.uv]
+index-url = "https://pypi.example.com/simple"
+`);
+    assert.equal(legacy.defaultIndex, 'https://pypi.example.com/simple');
+
+    const pypi = parseDocument(`[project]
+name = "demo"
+dependencies = ["requests"]
+
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true
+`);
+    assert.equal(pypi.defaultIndex, undefined);
+});
+
+test('parseDocument: the legacy tool.uv.dev-dependencies list is a section of its own', () => {
+    const parsed = parseDocument(`[project]
+name = "demo"
+dependencies = ["requests>=2"]
+
+[tool.uv]
+dev-dependencies = ["pytest>=8", "ruff"]
+`);
+    assert.deepEqual(parsed.deps.map(d => [d.packageName, d.section]), [
+        ['requests', 'project.dependencies'],
+        ['pytest', 'tool.uv.dev-dependencies'],
+        ['ruff', 'tool.uv.dev-dependencies'],
+    ]);
+    assert.equal(parsed.deps[1].line, 5);
+});
+
+test('parseDocument: a dependency with several constraints or a marker is located', () => {
+    const parsed = parseDocument(`[project]
+name = "demo"
+dependencies = [
+    "django>=5,<5.2",
+    "tomli>=2.0; python_version < '3.11'",
+]
+`);
+    assert.deepEqual(parsed.deps.map(d => [d.packageName, d.specifier, d.line]), [
+        ['django', '>=5,<5.2', 3],
+        ['tomli', '>=2.0', 4],
+    ]);
+});
+
+test('buildSnapshot: keyed on the whole specifier', () => {
+    const parsed = parseDocument(`[project]
+name = "demo"
+dependencies = ["django>=5,<5.2", "requests"]
+`);
+    const snapshot = buildSnapshot(parsed);
+    assert.equal(snapshot.dependencyVersions.get('project.dependencies:django'), '>=5,<5.2');
+    assert.equal(snapshot.dependencyVersions.has('project.dependencies:requests'), false);
 });

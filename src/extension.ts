@@ -1,6 +1,8 @@
 import * as vscode from 'vscode';
 import * as https from 'https';
+import * as os from 'os';
 import * as path from 'path';
+import { execFile } from 'child_process';
 import {
     DepLocation,
     ParsedDocument,
@@ -22,6 +24,16 @@ import {
     parseUvLock,
     resolveVersion,
 } from './audit';
+import {
+    Verdict,
+    assess,
+    describe,
+    isPinned,
+    resolutionOf,
+    sourceLabel,
+    uncheckedReason,
+    upgradeCommand,
+} from './outdated';
 import {
     IncludedRequirements,
     classifyRequirementsFile,
@@ -215,13 +227,48 @@ export function activate(context: vscode.ExtensionContext) {
         };
     }
 
-    // uv.lock sits next to the pyproject.toml and pins each declared dep to an
-    // exact version. Its transitive entries are never queried on their own.
+    // uv.lock sits next to the pyproject.toml — or, for a workspace member, next
+    // to the workspace root's pyproject.toml above it. Only a parent that
+    // declares [tool.uv.workspace] counts: an unrelated project's lock would
+    // pin the wrong versions.
+    async function findLock(document: vscode.TextDocument): Promise<vscode.Uri | undefined> {
+        const folder = vscode.workspace.getWorkspaceFolder(document.uri)?.uri.fsPath;
+        let dir = path.dirname(document.fileName);
+        for (let depth = 0; depth < 8; depth++) {
+            const candidate = vscode.Uri.file(path.join(dir, 'uv.lock'));
+            try {
+                await vscode.workspace.fs.stat(candidate);
+                return candidate;
+            } catch {
+                // no lock here
+            }
+            const parent = path.dirname(dir);
+            if (!folder || dir === folder || parent === dir) {
+                return undefined;
+            }
+            try {
+                const bytes = await vscode.workspace.fs.readFile(vscode.Uri.file(path.join(parent, 'pyproject.toml')));
+                if (!/\[tool\.uv\.workspace\]/.test(Buffer.from(bytes).toString('utf8'))) {
+                    return undefined;
+                }
+            } catch {
+                return undefined;
+            }
+            dir = parent;
+        }
+        return undefined;
+    }
+
+    // The locked version of each package. Transitive entries are never queried
+    // on their own.
     async function loadLock(document: vscode.TextDocument): Promise<Map<string, string> | undefined> {
         if (!isPyprojectTomlDocument(document)) {
             return undefined;
         }
-        const lockUri = vscode.Uri.file(path.join(path.dirname(document.fileName), 'uv.lock'));
+        const lockUri = await findLock(document);
+        if (!lockUri) {
+            return undefined;
+        }
         const key = lockUri.toString();
         try {
             const stat = await vscode.workspace.fs.stat(lockUri);
@@ -232,12 +279,111 @@ export function activate(context: vscode.ExtensionContext) {
             const bytes = await vscode.workspace.fs.readFile(lockUri);
             const lock = parseUvLock(Buffer.from(bytes).toString('utf8'));
             lockCache.set(key, { mtime: stat.mtime, lock });
-            outputChannel.appendLine(`[security] loaded uv.lock (${lock.size} packages)`);
+            outputChannel.appendLine(`[lock] loaded ${lockUri.fsPath} (${lock.size} packages)`);
             return lock;
         } catch {
             lockCache.delete(key);
             return undefined;
         }
+    }
+
+    // ---- uv lock --check -------------------------------------------------
+    // uv's own answer to "is the lockfile current": it exits 1 and says so
+    // when pyproject.toml has moved past uv.lock. Never writes anything.
+    type LockCheck = 'fresh' | 'stale' | 'nolock' | 'unavailable' | 'error';
+    const lockCollection = vscode.languages.createDiagnosticCollection('uv-lock');
+    context.subscriptions.push(lockCollection);
+    const UV_FALLBACKS = [
+        path.join(os.homedir(), '.local', 'bin', 'uv'),
+        path.join(os.homedir(), '.cargo', 'bin', 'uv'),
+        '/opt/homebrew/bin/uv',
+        '/usr/local/bin/uv',
+    ];
+    // undefined: not looked for yet; null: not found anywhere.
+    let uvExecutable: string | null | undefined;
+
+    function lockCheckEnabled(): boolean {
+        return vscode.workspace.getConfiguration('uv').get<boolean>('lockCheck', true);
+    }
+
+    function runUv(executable: string, args: string[], cwd?: string): Promise<{ code: number | string | null; stderr: string }> {
+        return new Promise(resolve => {
+            execFile(executable, args, {
+                cwd,
+                timeout: 60_000,
+                env: { ...process.env, UV_PYTHON_DOWNLOADS: 'never', NO_COLOR: '1' },
+            }, (error, _stdout, stderr) => {
+                const code = error ? ((error as NodeJS.ErrnoException).code ?? null) : 0;
+                resolve({ code, stderr: String(stderr ?? '') });
+            });
+        });
+    }
+
+    // VS Code started from the Dock does not see the shell's PATH, so the
+    // usual install locations are tried after the configured name.
+    async function findUv(): Promise<string | null> {
+        if (uvExecutable !== undefined) {
+            return uvExecutable;
+        }
+        const configured = vscode.workspace.getConfiguration('uv').get<string>('executable', 'uv') || 'uv';
+        for (const candidate of [configured, ...UV_FALLBACKS]) {
+            const { code } = await runUv(candidate, ['--version']);
+            if (code === 0) {
+                uvExecutable = candidate;
+                outputChannel.appendLine(`[lock] using ${candidate}`);
+                return candidate;
+            }
+        }
+        uvExecutable = null;
+        outputChannel.appendLine('[lock] uv not found; set uv.executable to its path to check uv.lock on save');
+        return null;
+    }
+
+    function renderLockDiagnostic(document: vscode.TextDocument, verdict: LockCheck) {
+        if (verdict !== 'stale') {
+            lockCollection.delete(document.uri);
+            return;
+        }
+        let line = 0;
+        for (let i = 0; i < document.lineCount; i++) {
+            if (document.lineAt(i).text.trim() === '[project]') {
+                line = i;
+                break;
+            }
+        }
+        const diagnostic = new vscode.Diagnostic(
+            document.lineAt(line).range,
+            'uv.lock is out of date with pyproject.toml. Run uv sync (or uv lock) to bring it up to date.',
+            vscode.DiagnosticSeverity.Warning
+        );
+        diagnostic.source = 'uv-lock';
+        diagnostic.code = 'stale';
+        lockCollection.set(document.uri, [diagnostic]);
+    }
+
+    async function runLockCheck(document: vscode.TextDocument): Promise<LockCheck> {
+        if (!isPyprojectTomlDocument(document) || document.uri.scheme !== 'file' || !lockCheckEnabled()) {
+            return 'unavailable';
+        }
+        const uv = await findUv();
+        if (!uv) {
+            return 'unavailable';
+        }
+        const { code, stderr } = await runUv(uv, ['lock', '--check', '--no-progress'], path.dirname(document.fileName));
+        let verdict: LockCheck;
+        if (code === 0) {
+            verdict = 'fresh';
+        } else if (/needs to be updated/.test(stderr)) {
+            verdict = 'stale';
+        } else if (/Unable to find lockfile/.test(stderr)) {
+            verdict = 'nolock';
+        } else {
+            verdict = 'error';
+            outputChannel.appendLine(`[lock] uv lock --check failed (${code}): ${stderr.trim()}`);
+        }
+        outputChannel.appendLine(`[lock] ${document.fileName}: ${verdict}`);
+        renderLockDiagnostic(document, verdict);
+        return verdict;
     }
 
     function severityToDiagnostic(severity: Severity): vscode.DiagnosticSeverity {
@@ -359,48 +505,44 @@ export function activate(context: vscode.ExtensionContext) {
     }
 
     async function updateDiagnostics(document: vscode.TextDocument) {
-        outputChannel.appendLine(`[updateDiagnostics] Checking file: ${document.fileName}`);
         if (!isSupportedDocument(document)) {
             return;
         }
 
         const parsed = getParsedDocument(document);
-        const diagnostics: vscode.Diagnostic[] = [];
+        const lock = await loadLock(document);
+        const checked = parsed.deps.filter(dep => !uncheckedReason(dep, parsed.defaultIndex, lock));
 
-        for (const dep of parsed.deps) {
-            outputChannel.appendLine(`[updateDiagnostics] Found dependency: ${dep.packageName} ${dep.versionSpec} ${dep.currentVersion}`);
-            if (!dep.currentVersion || dep.currentVersion === '*') {
-                continue;
-            }
-
+        const results = await Promise.all(checked.map(async dep => {
             try {
                 const pypiData = await fetchPypiData(dep.packageName);
-                const latestVersion = pypiData.info.version;
-                outputChannel.appendLine(`[updateDiagnostics] ${dep.packageName}: current=${dep.currentVersion}, latest=${latestVersion}`);
-
-                if (latestVersion !== dep.currentVersion) {
-                    const lineText = document.lineAt(dep.line).text;
-                    const versionInItem = dep.versionSpec + dep.currentVersion;
-                    const relativeStart = lineText.slice(dep.contentStart, dep.contentEnd).indexOf(versionInItem);
-                    if (relativeStart !== -1) {
-                        const startPos = dep.contentStart + relativeStart;
-                        const range = new vscode.Range(
-                            new vscode.Position(dep.line, startPos),
-                            new vscode.Position(dep.line, startPos + versionInItem.length)
-                        );
-
-                        const diagnostic = new vscode.Diagnostic(
-                            range,
-                            `${dep.packageName} is outdated. Latest version is ${latestVersion}`,
-                            vscode.DiagnosticSeverity.Error
-                        );
-                        diagnostic.source = 'uv-pypi';
-                        diagnostics.push(diagnostic);
-                    }
-                }
+                const verdict = assess(dep, pypiData.info.version, parsed.defaultIndex, lock);
+                outputChannel.appendLine(`[outdated] ${dep.packageName} ${dep.specifier || '(any)'}: ${verdict.kind}`);
+                return { dep, verdict };
             } catch (e: any) {
-                outputChannel.appendLine(`[updateDiagnostics] Error fetching ${dep.packageName}: ${e.message}`);
+                outputChannel.appendLine(`[outdated] Error fetching ${dep.packageName}: ${e.message}`);
+                return undefined;
             }
+        }));
+
+        const diagnostics: vscode.Diagnostic[] = [];
+        for (const result of results) {
+            if (!result) {
+                continue;
+            }
+            const message = describe(result.dep, result.verdict);
+            if (!message) {
+                continue;
+            }
+            const { dep } = result;
+            const diagnostic = new vscode.Diagnostic(
+                new vscode.Range(dep.line, dep.contentStart, dep.line, dep.contentEnd),
+                message,
+                vscode.DiagnosticSeverity.Warning
+            );
+            diagnostic.source = 'uv-pypi';
+            diagnostic.code = result.verdict.kind;
+            diagnostics.push(diagnostic);
         }
 
         diagnosticCollection.set(document.uri, diagnostics);
@@ -436,11 +578,36 @@ export function activate(context: vscode.ExtensionContext) {
         const activeDoc = vscode.window.activeTextEditor.document;
         if (isPyprojectTomlDocument(activeDoc)) {
             lastSavedSnapshot.set(activeDoc.uri.toString(), buildSnapshot(getParsedDocument(activeDoc)));
+            runLockCheck(activeDoc);
         }
         triggerUpdateDiagnostics(activeDoc);
         triggerSecurityCheck(activeDoc);
         refreshActiveDocContext(activeDoc);
     }
+
+    // uv sync and uv lock rewrite uv.lock: the locked versions, the lock's
+    // currency and the advisories of every open pyproject.toml follow it.
+    const lockWatcher = vscode.workspace.createFileSystemWatcher('**/uv.lock');
+    let lockWatcherTimeout: NodeJS.Timeout | undefined;
+    const onLockChanged = () => {
+        if (lockWatcherTimeout) {
+            clearTimeout(lockWatcherTimeout);
+        }
+        lockWatcherTimeout = setTimeout(() => {
+            for (const document of vscode.workspace.textDocuments) {
+                if (!isPyprojectTomlDocument(document)) {
+                    continue;
+                }
+                updateDiagnostics(document);
+                runLockCheck(document);
+                triggerSecurityCheck(document);
+            }
+        }, 1000);
+    };
+    lockWatcher.onDidChange(onLockChanged);
+    lockWatcher.onDidCreate(onLockChanged);
+    lockWatcher.onDidDelete(onLockChanged);
+    context.subscriptions.push(lockWatcher);
 
     context.subscriptions.push(
         vscode.window.onDidChangeActiveTextEditor(editor => {
@@ -458,6 +625,7 @@ export function activate(context: vscode.ExtensionContext) {
                 return;
             }
             lastSavedSnapshot.set(document.uri.toString(), buildSnapshot(getParsedDocument(document)));
+            runLockCheck(document);
         }),
         vscode.workspace.onDidSaveTextDocument(async document => {
             if (!isPyprojectTomlDocument(document)) {
@@ -467,9 +635,15 @@ export function activate(context: vscode.ExtensionContext) {
             const key = document.uri.toString();
             const previous = lastSavedSnapshot.get(key);
             const current = buildSnapshot(getParsedDocument(document));
+            lastSavedSnapshot.set(key, current);
             const { dependencyChanged, projectVersionChanged } = hasVersionUpdates(previous, current);
 
-            if (dependencyChanged || projectVersionChanged) {
+            // uv's own verdict when uv can be run; the snapshot's otherwise.
+            const check = await runLockCheck(document);
+            let prompt: string | undefined;
+            if (check === 'stale') {
+                prompt = 'uv.lock is out of date with pyproject.toml. Run uv sync now?';
+            } else if (check !== 'fresh' && (dependencyChanged || projectVersionChanged)) {
                 const parts: string[] = [];
                 if (dependencyChanged) {
                     parts.push('package versions');
@@ -477,32 +651,44 @@ export function activate(context: vscode.ExtensionContext) {
                 if (projectVersionChanged) {
                     parts.push('project version');
                 }
+                prompt = `Detected updates to ${parts.join(' and ')}. Run uv sync now?`;
+            }
 
-                const selection = await vscode.window.showInformationMessage(
-                    `Detected updates to ${parts.join(' and ')}. Run uv sync now?`,
-                    'Run uv sync',
-                    'Later'
-                );
-
+            if (prompt) {
+                const selection = await vscode.window.showInformationMessage(prompt, 'Run uv sync', 'Later');
                 if (selection === 'Run uv sync') {
                     runInTerminal('uv sync', 'uv sync');
                     vscode.window.showInformationMessage('Running uv sync...');
                 }
             }
 
-            lastSavedSnapshot.set(key, current);
             // uv sync may have rewritten uv.lock, so re-resolve versions.
             triggerSecurityCheck(document);
         }),
         vscode.workspace.onDidCloseTextDocument(document => {
             diagnosticCollection.delete(document.uri);
             securityCollection.delete(document.uri);
+            lockCollection.delete(document.uri);
             const key = document.uri.toString();
             parsedDocCache.delete(key);
             lastSavedSnapshot.delete(key);
             securityFindings.delete(key);
         }),
         vscode.workspace.onDidChangeConfiguration(event => {
+            if (event.affectsConfiguration('uv.executable')) {
+                uvExecutable = undefined;
+            }
+            if (event.affectsConfiguration('uv.lockCheck') || event.affectsConfiguration('uv.executable')) {
+                if (!lockCheckEnabled()) {
+                    lockCollection.clear();
+                } else {
+                    for (const document of vscode.workspace.textDocuments) {
+                        if (isPyprojectTomlDocument(document)) {
+                            runLockCheck(document);
+                        }
+                    }
+                }
+            }
             if (!event.affectsConfiguration('uv.security')) {
                 return;
             }
@@ -518,7 +704,6 @@ export function activate(context: vscode.ExtensionContext) {
 
     const pypiHoverProvider = vscode.languages.registerHoverProvider(supportedSelector, {
         async provideHover(document, position, token) {
-            outputChannel.appendLine(`[hover] provideHover called at line ${position.line}`);
             if (!isSupportedDocument(document)) {
                 return null;
             }
@@ -532,29 +717,58 @@ export function activate(context: vscode.ExtensionContext) {
             const hoveredWord = document.getText(wordRange);
             if (hoveredWord !== dep.packageName) return null;
 
-            try {
-                const pypiData = await fetchPypiData(dep.packageName);
-                const latestVersion = pypiData.info.version;
-                const markdown = new vscode.MarkdownString();
-                markdown.isTrusted = true;
-                markdown.appendMarkdown(`**PyPI: ${dep.packageName}**\n\nLatest version: \`${latestVersion}\`\n\n[View on PyPI](https://pypi.org/project/${dep.packageName}/)`);
+            const markdown = new vscode.MarkdownString();
+            markdown.isTrusted = true;
+            markdown.supportThemeIcons = true;
+            markdown.appendMarkdown(`**${dep.packageName}**`);
 
-                const advisories = (securityFindings.get(document.uri.toString()) ?? [])
-                    .filter(f => normalizePackageName(f.packageName) === normalizePackageName(dep.packageName));
-                if (advisories.length > 0) {
-                    markdown.appendMarkdown(`\n\n---\n\n**$(shield) ${advisories.length} known ${advisories.length === 1 ? 'advisory' : 'advisories'}**\n\n`);
-                    markdown.supportThemeIcons = true;
-                    for (const finding of advisories) {
-                        const fix = finding.recommendedFix ? ` — fixed in \`${finding.recommendedFix}\`` : ' — no fix published';
-                        markdown.appendMarkdown(`- [${findingLabel(finding)}](https://osv.dev/vulnerability/${finding.id}) (${finding.severity})${fix}\n\n  ${finding.summary}\n`);
+            const lock = await loadLock(document);
+            const reason = uncheckedReason(dep, parsed.defaultIndex, lock);
+            if (reason === 'source') {
+                markdown.appendMarkdown(` — ${sourceLabel(dep)}\n\nNot checked against PyPI: uv takes it from \`[tool.uv.sources]\`.`);
+            } else if (reason === 'index') {
+                markdown.appendMarkdown(`\n\nNot checked against PyPI: this project's default index is \`${parsed.defaultIndex}\`.`);
+            } else {
+                try {
+                    const pypiData = await fetchPypiData(dep.packageName);
+                    const latest: string = pypiData.info.version;
+                    const resolution = resolutionOf(dep, lock);
+                    const facts = [`Declared: \`${dep.specifier || 'any version'}\``];
+                    if (resolution) {
+                        facts.push(`${resolution.from === 'lock' ? 'Locked' : 'Pinned'}: \`${resolution.version}\``);
                     }
-                }
+                    facts.push(`Latest on PyPI: \`${latest}\``);
+                    markdown.appendMarkdown(`\n\n${facts.join(' · ')}`);
 
-                return new vscode.Hover(markdown, wordRange);
-            } catch (err: any) {
-                outputChannel.appendLine(`[hover] Error: ${err.message}`);
-                return null;
+                    if (!reason) {
+                        const verdict = assess(dep, latest, parsed.defaultIndex, lock);
+                        const message = describe(dep, verdict);
+                        if (message) {
+                            markdown.appendMarkdown(`\n\n$(warning) ${message}`);
+                        } else if (resolution) {
+                            markdown.appendMarkdown('\n\n$(check) Up to date.');
+                        } else {
+                            markdown.appendMarkdown(`\n\n$(check) The constraint admits ${latest}.`);
+                        }
+                    }
+                    markdown.appendMarkdown(`\n\n[View on PyPI](https://pypi.org/project/${dep.packageName}/)`);
+                } catch (err: any) {
+                    outputChannel.appendLine(`[hover] Error: ${err.message}`);
+                    return null;
+                }
             }
+
+            const advisories = (securityFindings.get(document.uri.toString()) ?? [])
+                .filter(f => normalizePackageName(f.packageName) === normalizePackageName(dep.packageName));
+            if (advisories.length > 0) {
+                markdown.appendMarkdown(`\n\n---\n\n**$(shield) ${advisories.length} known ${advisories.length === 1 ? 'advisory' : 'advisories'}**\n\n`);
+                for (const finding of advisories) {
+                    const fix = finding.recommendedFix ? ` — fixed in \`${finding.recommendedFix}\`` : ' — no fix published';
+                    markdown.appendMarkdown(`- [${findingLabel(finding)}](https://osv.dev/vulnerability/${finding.id}) (${finding.severity})${fix}\n\n  ${finding.summary}\n`);
+                }
+            }
+
+            return new vscode.Hover(markdown, wordRange);
         }
     });
 
@@ -574,7 +788,8 @@ export function activate(context: vscode.ExtensionContext) {
                 }
                 const dep = findDepAtPosition(parsed, lineIndex, range.start.character) || lineDeps[0];
 
-                if (!dep.currentVersion || dep.currentVersion === '*') {
+                const lock = await loadLock(document);
+                if (uncheckedReason(dep, parsed.defaultIndex, lock)) {
                     return [];
                 }
 
@@ -582,39 +797,60 @@ export function activate(context: vscode.ExtensionContext) {
 
                 try {
                     const pypiData = await fetchPypiData(dep.packageName);
-                    const latestVersion = pypiData.info.version;
+                    const latestVersion: string = pypiData.info.version;
                     const allVersions = Object.keys(pypiData.releases).sort((a, b) => b.localeCompare(a, undefined, { numeric: true, sensitivity: 'base' }));
+                    const verdict = assess(dep, latestVersion, parsed.defaultIndex, lock);
+                    const lineDiagnostics = context.diagnostics.filter(d => d.source === 'uv-pypi' && d.range.start.line === lineIndex);
 
                     const actions: vscode.CodeAction[] = [];
 
-                    const createReplacementLine = (newVer: string) => {
-                        const newItem = `${dep.packageWithExtras}${dep.versionSpec}${newVer}`;
-                        return lineText.slice(0, dep.contentStart) + newItem + lineText.slice(dep.contentEnd);
-                    };
-
-                    if (latestVersion !== dep.currentVersion) {
-                        const upgradeAction = new vscode.CodeAction(`Upgrade ${dep.packageName} to latest (${latestVersion})`, vscode.CodeActionKind.QuickFix);
-                        const edit = new vscode.WorkspaceEdit();
-                        const fullLineRange = document.lineAt(lineIndex).range;
-                        edit.replace(document.uri, fullLineRange, createReplacementLine(latestVersion));
-                        upgradeAction.edit = edit;
-
-                        const lineDiagnostics = context.diagnostics.filter(d => d.range.start.line === lineIndex);
-                        if (lineDiagnostics.length > 0) {
-                            upgradeAction.diagnostics = lineDiagnostics;
-                        }
-
-                        upgradeAction.isPreferred = true;
-                        actions.push(upgradeAction);
+                    // The lock holds an older version the constraint already
+                    // admits: move the lock, leave the file alone.
+                    if (verdict.kind === 'lock-behind') {
+                        const upgrade = new vscode.CodeAction(
+                            `Upgrade ${dep.packageName} to ${latestVersion} in uv.lock (${upgradeCommand([dep.packageName])})`,
+                            vscode.CodeActionKind.QuickFix
+                        );
+                        upgrade.command = {
+                            command: 'uv.upgradePackage',
+                            title: 'Upgrade in uv.lock',
+                            arguments: [[dep.packageName]]
+                        };
+                        upgrade.diagnostics = lineDiagnostics;
+                        upgrade.isPreferred = true;
+                        actions.push(upgrade);
                     }
 
-                    const selectAction = new vscode.CodeAction(`Select version for ${dep.packageName}...`, vscode.CodeActionKind.QuickFix);
-                    selectAction.command = {
-                        command: 'uv.selectVersion',
-                        title: 'Select Version',
-                        arguments: [document.uri, lineIndex, allVersions, lineText, dep.contentStart, dep.contentEnd, `${dep.packageWithExtras}${dep.versionSpec}`]
-                    };
-                    actions.push(selectAction);
+                    // An edit of the version is only possible with one constraint.
+                    if (dep.versionSpec) {
+                        const createReplacementLine = (newVer: string) => {
+                            const newItem = `${dep.packageWithExtras}${dep.versionSpec}${newVer}`;
+                            return lineText.slice(0, dep.contentStart) + newItem + lineText.slice(dep.contentEnd);
+                        };
+
+                        if (latestVersion !== dep.currentVersion) {
+                            const label = isPinned(dep)
+                                ? `Upgrade ${dep.packageName} to latest (${latestVersion})`
+                                : `Change the constraint to ${dep.versionSpec}${latestVersion}`;
+                            const rewrite = new vscode.CodeAction(label, vscode.CodeActionKind.QuickFix);
+                            const edit = new vscode.WorkspaceEdit();
+                            edit.replace(document.uri, document.lineAt(lineIndex).range, createReplacementLine(latestVersion));
+                            rewrite.edit = edit;
+                            if (verdict.kind === 'constraint-excludes') {
+                                rewrite.diagnostics = lineDiagnostics;
+                                rewrite.isPreferred = true;
+                            }
+                            actions.push(rewrite);
+                        }
+
+                        const selectAction = new vscode.CodeAction(`Select version for ${dep.packageName}...`, vscode.CodeActionKind.QuickFix);
+                        selectAction.command = {
+                            command: 'uv.selectVersion',
+                            title: 'Select Version',
+                            arguments: [document.uri, lineIndex, allVersions, lineText, dep.contentStart, dep.contentEnd, `${dep.packageWithExtras}${dep.versionSpec}`]
+                        };
+                        actions.push(selectAction);
+                    }
 
                     return actions;
                 } catch (err: any) {
@@ -625,6 +861,34 @@ export function activate(context: vscode.ExtensionContext) {
         },
         { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }
     );
+
+    // The stale-lock warning's one fix.
+    const lockCodeActionProvider = vscode.languages.registerCodeActionsProvider(
+        pyprojectSelector,
+        {
+            provideCodeActions(document, range, context) {
+                const stale = context.diagnostics.filter(d => d.source === 'uv-lock');
+                if (stale.length === 0) {
+                    return [];
+                }
+                const sync = new vscode.CodeAction('Run uv sync', vscode.CodeActionKind.QuickFix);
+                sync.command = { command: 'uv.sync', title: 'Run uv sync' };
+                sync.diagnostics = stale;
+                sync.isPreferred = true;
+                return [sync];
+            }
+        },
+        { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }
+    );
+
+    const upgradePackageCmd = vscode.commands.registerCommand('uv.upgradePackage', (packageNames: string[]) => {
+        if (!Array.isArray(packageNames) || packageNames.length === 0) {
+            return;
+        }
+        const command = upgradeCommand(packageNames);
+        runInTerminal(command, command);
+        vscode.window.showInformationMessage(`Running ${command}...`);
+    });
 
     // Separate from the outdated-version provider, which bails on deps that have
     // no pinned version — a security fix is worth offering there too.
@@ -864,91 +1128,85 @@ export function activate(context: vscode.ExtensionContext) {
 
         panel.webview.html = getDependencyHtml([], true, [], false);
 
-        interface DepRow {
-            name: string;
-            currentVersion: string;
-            latestVersion: string;
-            versionSpec: string;
-            lineIndex: number;
-            lineText: string;
-            upToDate: boolean;
-            error: boolean;
-        }
-        const rows: DepRow[] = [];
-
         const securityEnabled = securityConfig().enabled;
         const auditPromise = securityEnabled
             ? updateSecurityDiagnostics(document).then(f => f ?? [])
             : Promise.resolve<Finding[]>([]);
 
-        const results = await Promise.allSettled(
-            parsed.deps.map(async (dep: DepLocation) => {
-                const lineText = document.lineAt(dep.line).text;
-                const base = {
-                    name: dep.packageName,
-                    currentVersion: dep.currentVersion,
-                    versionSpec: dep.versionSpec,
-                    lineIndex: dep.line,
-                    lineText,
-                };
-                if (!dep.currentVersion || dep.currentVersion === '*') {
-                    return { ...base, latestVersion: 'N/A', upToDate: true, error: false };
-                }
-                try {
-                    const pypiData = await fetchPypiData(dep.packageName);
-                    const latestVersion = pypiData.info.version;
-                    return { ...base, latestVersion, upToDate: latestVersion === dep.currentVersion, error: false };
-                } catch {
-                    return { ...base, latestVersion: 'error', upToDate: false, error: true };
-                }
-            })
-        );
-
-        for (const result of results) {
-            if (result.status === 'fulfilled') {
-                rows.push(result.value);
+        const lock = await loadLock(document);
+        const rows: DepRow[] = await Promise.all(parsed.deps.map(async (dep: DepLocation): Promise<DepRow> => {
+            const resolution = resolutionOf(dep, lock);
+            const base: DepRow = {
+                name: dep.packageName,
+                declared: dep.specifier,
+                locked: resolution?.from === 'lock' ? resolution.version : '',
+                latest: '',
+                versionSpec: dep.versionSpec,
+                currentVersion: dep.currentVersion,
+                lineIndex: dep.line,
+                lineText: document.lineAt(dep.line).text,
+                status: 'current',
+            };
+            const reason = uncheckedReason(dep, parsed.defaultIndex, lock);
+            if (reason) {
+                const label = reason === 'source' ? dep.source!.kind : reason === 'index' ? 'own index' : 'unversioned';
+                return { ...base, status: 'unchecked', note: label };
             }
-        }
+            try {
+                const pypiData = await fetchPypiData(dep.packageName);
+                const verdict: Verdict = assess(dep, pypiData.info.version, parsed.defaultIndex, lock);
+                const status: DepRow['status'] = verdict.kind === 'unchecked' ? 'unchecked' : verdict.kind;
+                return { ...base, latest: pypiData.info.version, status };
+            } catch {
+                return { ...base, status: 'error' };
+            }
+        }));
 
         panel.webview.html = getDependencyHtml(rows, false, await auditPromise, securityEnabled);
 
-        panel.webview.onDidReceiveMessage(async (message: { command: string; name: string; lineIndex: number; lineText: string; versionSpec: string; currentVersion: string; latestVersion: string }) => {
+        const rewrite = (line: vscode.TextLine, row: DepRow): string => {
+            const escapedSpec = row.versionSpec.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const escapedVer = row.currentVersion.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            return line.text.replace(new RegExp(`(${escapedSpec})${escapedVer}`), `${row.versionSpec}${row.latest}`);
+        };
+
+        panel.webview.onDidReceiveMessage(async (message: { command: string; name?: string }) => {
             if (message.command === 'upgrade') {
-                const doc = await vscode.workspace.openTextDocument(uri);
-                const line = doc.lineAt(message.lineIndex);
-                const escapedSpec = message.versionSpec.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                const escapedVer = message.currentVersion.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                const newText = line.text.replace(
-                    new RegExp(`(${escapedSpec})${escapedVer}`),
-                    `${message.versionSpec}${message.latestVersion}`
-                );
-                const edit = new vscode.WorkspaceEdit();
-                edit.replace(uri, line.range, newText);
-                await vscode.workspace.applyEdit(edit);
-                await doc.save();
-
-                panel.webview.postMessage({ command: 'upgraded', name: message.name, latestVersion: message.latestVersion });
-            } else if (message.command === 'upgradeAll') {
-                const doc = await vscode.workspace.openTextDocument(uri);
-                const outdated = rows
-                    .filter(r => !r.upToDate && !r.error && r.currentVersion && r.currentVersion !== '*')
-                    .sort((a, b) => b.lineIndex - a.lineIndex);
-
-                const edit = new vscode.WorkspaceEdit();
-                for (const row of outdated) {
-                    const line = doc.lineAt(row.lineIndex);
-                    const escapedSpec = row.versionSpec.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                    const escapedVer = row.currentVersion.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                    const newText = line.text.replace(
-                        new RegExp(`(${escapedSpec})${escapedVer}`),
-                        `${row.versionSpec}${row.latestVersion}`
-                    );
-                    edit.replace(uri, line.range, newText);
+                const row = rows.find(r => r.name === message.name);
+                if (!row) {
+                    return;
                 }
+                if (row.status === 'lock-behind') {
+                    vscode.commands.executeCommand('uv.upgradePackage', [row.name]);
+                    panel.webview.postMessage({ command: 'upgrading', name: row.name });
+                    return;
+                }
+                const doc = await vscode.workspace.openTextDocument(uri);
+                const line = doc.lineAt(row.lineIndex);
+                const edit = new vscode.WorkspaceEdit();
+                edit.replace(uri, line.range, rewrite(line, row));
                 await vscode.workspace.applyEdit(edit);
                 await doc.save();
-
-                panel.webview.postMessage({ command: 'allUpgraded' });
+                panel.webview.postMessage({ command: 'upgraded', name: row.name, latest: row.latest });
+            } else if (message.command === 'upgradeAll') {
+                const edits = rows
+                    .filter(r => r.status === 'constraint-excludes' && r.versionSpec)
+                    .sort((a, b) => b.lineIndex - a.lineIndex);
+                if (edits.length > 0) {
+                    const doc = await vscode.workspace.openTextDocument(uri);
+                    const edit = new vscode.WorkspaceEdit();
+                    for (const row of edits) {
+                        const line = doc.lineAt(row.lineIndex);
+                        edit.replace(uri, line.range, rewrite(line, row));
+                    }
+                    await vscode.workspace.applyEdit(edit);
+                    await doc.save();
+                }
+                const locked = rows.filter(r => r.status === 'lock-behind').map(r => r.name);
+                if (locked.length > 0) {
+                    vscode.commands.executeCommand('uv.upgradePackage', locked);
+                }
+                panel.webview.postMessage({ command: 'allUpgraded', edited: edits.map(r => r.name), locked });
             }
         }, undefined, context.subscriptions);
     });
@@ -1146,18 +1404,37 @@ export function activate(context: vscode.ExtensionContext) {
         }
     });
 
-    context.subscriptions.push(uvSyncCmd, uvAddCmd, uvRunCmd, pypiHoverProvider, pypiCodeActionProvider, securityCodeActionProvider, versionBumpProvider, upgradeVersionCmd, selectVersionCmd, selectPythonVersionCmd, showDependenciesCmd, checkSecurityCmd, checkPackageSecurityCmd, convertToUvCmd);
+    context.subscriptions.push(uvSyncCmd, uvAddCmd, uvRunCmd, pypiHoverProvider, pypiCodeActionProvider, lockCodeActionProvider, securityCodeActionProvider, versionBumpProvider, upgradePackageCmd, upgradeVersionCmd, selectVersionCmd, selectPythonVersionCmd, showDependenciesCmd, checkSecurityCmd, checkPackageSecurityCmd, convertToUvCmd);
 }
 
 const SEVERITY_ORDER: Severity[] = ['CRITICAL', 'HIGH', 'MODERATE', 'LOW', 'UNKNOWN'];
 
+export interface DepRow {
+    name: string;
+    // The specifier as declared, "" for any version.
+    declared: string;
+    // The version uv.lock holds, "" when there is no lock entry.
+    locked: string;
+    // PyPI's latest, "" when not fetched.
+    latest: string;
+    // For the in-file rewrite: a single constraint's operator and version.
+    versionSpec: string;
+    currentVersion: string;
+    lineIndex: number;
+    lineText: string;
+    status: 'current' | 'lock-behind' | 'constraint-excludes' | 'unchecked' | 'error';
+    // Why it was not checked: the source kind, "own index" or "unversioned".
+    note?: string;
+}
+
 export function getDependencyHtml(
-    rows: Array<{ name: string; currentVersion: string; latestVersion: string; versionSpec: string; lineIndex: number; lineText: string; upToDate: boolean; error: boolean }>,
+    rows: DepRow[],
     loading: boolean,
     findings: Finding[],
     securityEnabled: boolean
 ): string {
-    const hasOutdated = rows.some(r => !r.upToDate && !r.error);
+    const behind = rows.filter(r => r.status === 'lock-behind' || (r.status === 'constraint-excludes' && r.versionSpec));
+    const hasOutdated = behind.length > 0;
 
     const findingsByPackage = new Map<string, Finding[]>();
     for (const finding of findings) {
@@ -1186,26 +1463,55 @@ export function getDependencyHtml(
         return `<span class="sev sev-${worst.toLowerCase()}">${worst}</span><div class="advisories">${links}</div>`;
     };
 
-    const tableRows = rows.map(row => {
-        const statusCell = row.error
-            ? '<span class="error">&#x26A0; fetch error</span>'
-            : row.upToDate
-                ? '<span class="ok">&#x2714;</span>'
-                : `<button class="upgrade-btn" data-name="${escapeHtml(row.name)}" data-line="${row.lineIndex}" data-linetext="${escapeHtml(row.lineText)}" data-spec="${escapeHtml(row.versionSpec)}" data-current="${escapeHtml(row.currentVersion)}" data-latest="${escapeHtml(row.latestVersion)}">Upgrade</button>`;
+    const statusCell = (row: DepRow): string => {
+        switch (row.status) {
+            case 'error':
+                return '<span class="error">&#x26A0; fetch error</span>';
+            case 'unchecked':
+                return `<span class="muted" title="Not checked against PyPI">${escapeHtml(row.note ?? 'not checked')}</span>`;
+            case 'current':
+                return '<span class="ok">&#x2714;</span>';
+            case 'lock-behind':
+                return `<button class="upgrade-btn" data-name="${escapeHtml(row.name)}" title="${escapeHtml(upgradeCommand([row.name]))}">Upgrade lock</button>`;
+            case 'constraint-excludes':
+                return row.versionSpec
+                    ? `<button class="upgrade-btn" data-name="${escapeHtml(row.name)}" title="Rewrite the version in the file">Upgrade</button>`
+                    : '<span class="muted" title="Several constraints: edit them by hand">constraint excludes it</span>';
+        }
+    };
 
+    const tableRows = rows.map(row => {
         const vulnerable = securityEnabled && (findingsByPackage.get(normalizePackageName(row.name))?.length ?? 0) > 0;
-        const rowClass = [row.upToDate ? '' : row.error ? 'row-error' : 'row-outdated', vulnerable ? 'row-vulnerable' : '']
-            .filter(Boolean)
-            .join(' ');
+        const rowClass = [
+            row.status === 'error' ? 'row-error' : row.status === 'lock-behind' || row.status === 'constraint-excludes' ? 'row-outdated' : '',
+            vulnerable ? 'row-vulnerable' : '',
+        ].filter(Boolean).join(' ');
+        const declaredClass = row.status === 'constraint-excludes' ? 'version behind' : 'version';
+        const lockedClass = row.status === 'lock-behind' ? 'version behind' : 'version';
 
         return `<tr id="row-${escapeHtml(row.name)}" class="${rowClass}">
             <td class="name"><a href="https://pypi.org/project/${escapeHtml(row.name)}/">${escapeHtml(row.name)}</a></td>
-            <td class="version">${escapeHtml(row.currentVersion || 'any')}</td>
-            <td class="version">${escapeHtml(row.latestVersion)}</td>
+            <td class="${declaredClass}">${escapeHtml(row.declared || 'any')}</td>
+            <td class="${lockedClass}">${row.locked ? escapeHtml(row.locked) : '<span class="muted">&ndash;</span>'}</td>
+            <td class="version latest">${row.latest ? escapeHtml(row.latest) : '<span class="muted">&ndash;</span>'}</td>
             <td class="security">${securityCell(row.name)}</td>
-            <td class="status">${statusCell}</td>
+            <td class="status">${statusCell(row)}</td>
         </tr>`;
     }).join('\n');
+
+    const counts = {
+        current: rows.filter(r => r.status === 'current').length,
+        behind: rows.filter(r => r.status === 'lock-behind' || r.status === 'constraint-excludes').length,
+        unchecked: rows.filter(r => r.status === 'unchecked').length,
+        errors: rows.filter(r => r.status === 'error').length,
+    };
+    const summary = [
+        `${rows.length} dependencies`,
+        `${counts.current} up to date`,
+        `${counts.behind} behind`,
+        counts.unchecked ? `${counts.unchecked} not checked against PyPI` : '',
+        counts.errors ? `${counts.errors} errors` : '',
+    ].filter(Boolean);
 
     return `<!DOCTYPE html>
 <html lang="en">
@@ -1229,7 +1535,7 @@ export function getDependencyHtml(
     .version { font-family: var(--vscode-editor-font-family); }
     .ok { color: var(--vscode-testing-iconPassed); font-size: 1.2em; }
     .error { color: var(--vscode-testing-iconErrored); font-size: 0.85em; }
-    .row-outdated .version:nth-child(2) { color: var(--vscode-errorForeground); }
+    .behind { color: var(--vscode-editorWarning-foreground); }
     .upgrade-btn, .upgrade-all-btn {
         background: var(--vscode-button-background);
         color: var(--vscode-button-foreground);
@@ -1267,31 +1573,35 @@ export function getDependencyHtml(
 <body>
     <h1>Dependencies</h1>
     ${loading ? '<div class="loading">Fetching dependency info from PyPI...</div>' : `
-    <p class="summary">${rows.length} dependencies &mdash; ${rows.filter(r => r.upToDate).length} up to date, ${rows.filter(r => !r.upToDate && !r.error).length} outdated${rows.some(r => r.error) ? `, ${rows.filter(r => r.error).length} errors` : ''}</p>
+    <p class="summary">${summary.join(' &mdash; ')}</p>
     ${securityEnabled
         ? `<p class="security-note">${findings.length === 0 ? 'No known advisories affect these dependencies.' : `${findings.length} advisor${findings.length === 1 ? 'y' : 'ies'} from the OSV database.`}</p>`
         : '<p class="security-note">Security checking is off. Enable <code>uv.security.enabled</code> to check dependencies against the OSV advisory database.</p>'}
-    ${hasOutdated ? '<button class="upgrade-all-btn" id="upgradeAllBtn">Upgrade All</button>' : ''}
+    ${hasOutdated ? '<button class="upgrade-all-btn" id="upgradeAllBtn" title="Rewrites pins and constraints that exclude the latest version, and runs uv sync --upgrade-package for the rest">Upgrade All</button>' : ''}
     <table>
-        <thead><tr><th>Package</th><th>Current</th><th>Latest</th><th>Security</th><th>Status</th></tr></thead>
+        <thead><tr><th>Package</th><th>Declared</th><th>Locked</th><th>Latest</th><th>Security</th><th>Status</th></tr></thead>
         <tbody>${tableRows}</tbody>
     </table>
     <script>
         const vscode = acquireVsCodeApi();
 
+        const markDone = (row, latest) => {
+            row.className = '';
+            row.querySelectorAll('.behind').forEach(cell => cell.classList.remove('behind'));
+            if (latest) {
+                row.querySelector('.version:nth-child(2)').textContent = latest;
+            }
+            row.querySelector('.status').innerHTML = '<span class="ok">&#x2714;</span>';
+        };
+        const markRunning = (row) => {
+            row.querySelector('.status').innerHTML = '<span class="muted">running in the terminal…</span>';
+        };
+
         document.querySelectorAll('.upgrade-btn').forEach(btn => {
             btn.addEventListener('click', () => {
                 btn.disabled = true;
                 btn.textContent = 'Upgrading...';
-                vscode.postMessage({
-                    command: 'upgrade',
-                    name: btn.dataset.name,
-                    lineIndex: parseInt(btn.dataset.line),
-                    lineText: btn.dataset.linetext,
-                    versionSpec: btn.dataset.spec,
-                    currentVersion: btn.dataset.current,
-                    latestVersion: btn.dataset.latest
-                });
+                vscode.postMessage({ command: 'upgrade', name: btn.dataset.name });
             });
         });
 
@@ -1312,18 +1622,19 @@ export function getDependencyHtml(
             const msg = event.data;
             if (msg.command === 'upgraded') {
                 const row = document.getElementById('row-' + msg.name);
-                if (row) {
-                    row.className = '';
-                    row.querySelector('.version:nth-child(2)').textContent = msg.latestVersion;
-                    row.querySelector('.status').innerHTML = '<span class="ok">&#x2714;</span>';
-                }
+                if (row) { markDone(row, msg.latest); }
+            } else if (msg.command === 'upgrading') {
+                const row = document.getElementById('row-' + msg.name);
+                if (row) { markRunning(row); }
             } else if (msg.command === 'allUpgraded') {
-                document.querySelectorAll('.row-outdated').forEach(row => {
-                    const latest = row.querySelector('.version:nth-child(3)').textContent;
-                    row.className = '';
-                    row.querySelector('.version:nth-child(2)').textContent = latest;
-                    row.querySelector('.status').innerHTML = '<span class="ok">&#x2714;</span>';
-                });
+                for (const name of msg.edited) {
+                    const row = document.getElementById('row-' + name);
+                    if (row) { markDone(row, row.querySelector('.latest').textContent); }
+                }
+                for (const name of msg.locked) {
+                    const row = document.getElementById('row-' + name);
+                    if (row) { markRunning(row); }
+                }
                 if (upgradeAllBtn) { upgradeAllBtn.remove(); }
             }
         });

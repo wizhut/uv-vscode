@@ -638,6 +638,8 @@ export interface AuditTarget {
     packageName: string;
     versionSpec: string;
     currentVersion: string;
+    // The whole specifier (">=2,<3"); versionSpec + currentVersion when absent.
+    specifier?: string;
 }
 
 export interface Finding {
@@ -803,7 +805,7 @@ export async function auditDependencies(
 
     for (let i = 0; i < resolutions.length; i++) {
         const { dep, normalizedName, resolvedVersion, resolved } = resolutions[i];
-        const spec = resolved ? null : specToInterval(`${dep.versionSpec}${dep.currentVersion}`);
+        const spec = resolved ? null : specToInterval(dep.specifier ?? `${dep.versionSpec}${dep.currentVersion}`);
 
         for (const vuln of results[i] ?? []) {
             if (vuln.withdrawn) {

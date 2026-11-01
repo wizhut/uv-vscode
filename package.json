@@ -86,6 +86,10 @@
             {
                 "command": "uv.convertToUv",
                 "title": "UV: Convert requirements.txt to uv project"
+            },
+            {
+                "command": "uv.upgradePackage",
+                "title": "UV: Upgrade Package in uv.lock"
             }
         ],
         "menus": {
@@ -97,12 +101,26 @@
                 {
                     "command": "uv.checkPackageSecurity",
                     "when": "false"
+                },
+                {
+                    "command": "uv.upgradePackage",
+                    "when": "false"
                 }
             ]
         },
         "configuration": {
             "title": "Practical UV",
             "properties": {
+                "uv.lockCheck": {
+                    "type": "boolean",
+                    "default": true,
+                    "markdownDescription": "Run `uv lock --check` when a `pyproject.toml` is opened or saved, and when `uv.lock` changes, and warn when the lockfile is out of date with the project. The check never writes anything; it needs `uv` on the PATH or `#uv.executable#`."
+                },
+                "uv.executable": {
+                    "type": "string",
+                    "default": "uv",
+                    "markdownDescription": "The `uv` binary the lockfile check runs. When this is not found, `~/.local/bin/uv`, `~/.cargo/bin/uv`, `/opt/homebrew/bin/uv` and `/usr/local/bin/uv` are tried; terminal commands always use the shell's own `uv`."
+                },
                 "uv.security.enabled": {
                     "type": "boolean",
                     "default": false,

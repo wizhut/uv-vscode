@@ -46,7 +46,13 @@ Practical UV is built by [Wizhut.tech](https://wizhut.tech): Mac apps, open-sour
 
 ### 🔍 Outdated Dependency Detection
 
-Automatically checks your dependencies against PyPI and highlights outdated versions with inline diagnostics. Works in both `pyproject.toml` and `requirements.txt`.
+Checks your dependencies against PyPI and flags the ones that are behind, judged the way uv resolves them rather than by the number written after the operator:
+
+- **Locked behind.** The constraint admits the latest version, but `uv.lock` holds an older one (`requests>=2.28` locked at 2.31.0 when 2.32.3 is out). The fix is a lock upgrade, not an edit, and the quick fix runs it.
+- **Constraint excludes it.** An `==` pin, or a range such as `django>=5,<5.2`, keeps the latest version out. The fix is an edit.
+- **Up to date.** A range the lock satisfies at the latest version, or a range with no lock that admits it, is not flagged at all.
+
+`uv.lock` is read from next to `pyproject.toml` or, for a workspace member, from the workspace root. Dependencies that uv takes from `[tool.uv.sources]` — git, a path, a URL, a workspace member or a named index — are not checked against PyPI, and neither is anything in a project whose default index is not PyPI (`[[tool.uv.index]]` with `default = true`). Works in both `pyproject.toml` and `requirements.txt`; in a requirements file there is no lock, so only the constraint rule applies.
 
 ![Dependency update](contrib/screenshots/deoendency-update.png)
 
@@ -114,7 +120,11 @@ It prints the same commands, asks once (`--yes` skips the question, `--dry-run` 
 
 ### ⚡ Quick Fix: Upgrade to Latest
 
-Click the lightbulb (or press `Cmd+.` / `Ctrl+.`) on an outdated dependency to instantly upgrade it to the latest version. The same menu offers a per-dependency security check — see [Security Advisories](#️-security-advisories-opt-in).
+Click the lightbulb (or press `Cmd+.` / `Ctrl+.`) on a flagged dependency. A dependency whose lock is behind gets **Upgrade … in uv.lock**, which runs `uv sync --upgrade-package <name>` in the terminal and leaves the file alone; a pin or a constraint that excludes the latest version gets an edit that moves it there. The same menu offers a per-dependency security check — see [Security Advisories](#️-security-advisories-opt-in).
+
+### 🔒 Lockfile Check (`pyproject.toml` only)
+
+When a `pyproject.toml` is opened or saved, and whenever `uv.lock` changes, the extension runs `uv lock --check` — uv's own answer to whether the lockfile still matches the project, never writing anything — and warns on the `[project]` line when it does not, with **Run uv sync** as the quick fix. The save-time "Run uv sync now?" prompt follows the same verdict, so it appears exactly when the lock is out of date. Needs `uv` on the PATH or `uv.executable`; `uv.lockCheck` turns it off.
 
 ### 📋 Version Selection
 
@@ -136,16 +146,18 @@ Place your cursor on the `requires-python` line to quickly switch Python version
 
 ### 🔧 Hover Information
 
-Hover over a package name in a dependency section to see its latest PyPI version with a link to the project page.
+Hover over a package name in a dependency section to see the constraint as declared, the version `uv.lock` holds (or the pin), the latest on PyPI, and whether the dependency is behind — or, for a `[tool.uv.sources]` dependency, where uv takes it from instead.
 
 ### 📊 Dependency Dashboard
 
 Run **UV: Show Dependencies** from the command palette to open an interactive webview panel that lists all your dependencies with:
 
-- **Package name** and **current version**
+- **Package name**, the **declared** constraint and the **locked** version from `uv.lock`
 - **Latest version** from PyPI
 - **Security** — the worst severity affecting the package plus each CVE and its fixing version, or ✅ when clean (shown when `uv.security.enabled` is on)
-- **Status indicator** — ✅ if up-to-date, or an **Upgrade** button to update outdated packages
+- **Status** — ✅ if up to date, an **Upgrade lock** button that runs `uv sync --upgrade-package` for a lock that is behind, an **Upgrade** button that edits a pin or constraint that excludes the latest version, or the reason a dependency is not checked against PyPI (`git`, `path`, `workspace`, `index`)
+
+**Upgrade All** edits every pin and single constraint that excludes the latest version, and runs one `uv sync --upgrade-package …` for every dependency whose lock is behind.
 
 ### 🖥️ UV Commands
 
@@ -164,6 +176,8 @@ Run common `uv` commands directly from the command palette (`Cmd+Shift+P`):
 
 | Setting | Default | Description |
 |---------|---------|-------------|
+| `uv.lockCheck` | `true` | Run `uv lock --check` when a `pyproject.toml` is opened or saved and when `uv.lock` changes, and warn when the lockfile is out of date. Never writes anything. |
+| `uv.executable` | `uv` | The `uv` binary the lockfile check runs. When it is not found, `~/.local/bin/uv`, `~/.cargo/bin/uv`, `/opt/homebrew/bin/uv` and `/usr/local/bin/uv` are tried; terminal commands always use the shell's own `uv`. |
 | `uv.security.enabled` | `false` | Check declared dependencies against the OSV advisory database and report known vulnerabilities as diagnostics. Sends dependency names and versions to `api.osv.dev`. |
 | `uv.security.includeRangeFindings` | `false` | Also report advisories that a dependency's declared range *permits* but that its resolved version may not have. Requires `uv.security.enabled`. |
 
@@ -174,6 +188,9 @@ In `pyproject.toml`, dependencies are parsed using a real TOML parser ([`@iarna/
 - `[project]` → `dependencies = [...]`
 - `[project.optional-dependencies]` → `dev = [...]`, etc.
 - `[dependency-groups]` → `dev = [...]`, etc.
+- `[tool.uv]` → `dev-dependencies = [...]` (uv's list from before PEP 735)
+
+Each entry is read as a PEP 508 requirement: extras, a single constraint or several (`>=5,<5.2`), and an environment marker after `;`. `[tool.uv.sources]` tells which dependencies uv takes from git, a path, a URL, a workspace member or a named index, and `[[tool.uv.index]]` (or the legacy `tool.uv.index-url`) whether the default index is PyPI at all.
 
 In `requirements.txt` (and the variants listed above), each line is parsed as a PEP 508 requirement.
 

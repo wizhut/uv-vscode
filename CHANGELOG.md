@@ -5,6 +5,61 @@ All notable changes to **Practical UV** are documented in this file.
 Releases before 0.1.9 predate this file and are not documented here; see the
 git history for details.
 
+## [0.3.0]
+
+### Changed
+
+- **Outdated means behind the way uv resolves it, not a different number after
+  the operator.** A dependency declared as a range, `requests>=2.28` say, used
+  to be marked outdated — as an error — whenever 2.28 was not PyPI's latest,
+  which in a uv project is nearly always and says nothing. Now `uv.lock` is
+  read, and a dependency is flagged in two cases only: its constraint admits
+  the latest version but the lock holds an older one (**locked behind**), or
+  its pin or constraint keeps the latest version out (**constraint excludes
+  it**). A range the lock satisfies at the latest version, or a range with no
+  lock that admits it, is left alone. Both cases are warnings, not errors.
+
+- **The quick fix matches the case.** A lock that is behind gets **Upgrade … in
+  uv.lock**, which runs `uv sync --upgrade-package <name>` in the terminal and
+  leaves the file as it is; a pin or constraint that excludes the latest
+  version gets the edit that moves it there, as before. The dependency
+  dashboard does the same: **Declared** and **Locked** columns, an **Upgrade
+  lock** button for the first case, **Upgrade** for the second, and **Upgrade
+  All** doing both at once.
+
+- **The hover tells the whole story**: the constraint as declared, the locked
+  (or pinned) version, the latest on PyPI, and the verdict.
+
+- **The "Run uv sync now?" prompt follows uv's own verdict.** On save the
+  extension runs `uv lock --check` and asks only when the lockfile is out of
+  date — not whenever a version string changed. Where `uv` cannot be run, the
+  old comparison still applies.
+
+### Added
+
+- **`[tool.uv.sources]` is understood.** A dependency uv takes from git, a
+  path, a URL, a workspace member or a named index is no longer checked against
+  PyPI, where it used to come up as outdated or missing; the hover says where
+  it comes from instead. A project whose default index is not PyPI
+  (`[[tool.uv.index]]` with `default = true`, or the legacy
+  `tool.uv.index-url`) is not checked against PyPI at all.
+
+- **A lockfile check.** When a `pyproject.toml` is opened or saved, and
+  whenever `uv.lock` changes, `uv lock --check` runs — it never writes
+  anything — and a warning on the `[project]` line says when the lockfile is
+  out of date, with **Run uv sync** as its quick fix. `uv.lockCheck` turns it
+  off; `uv.executable` names the binary when `uv` is not on VS Code's PATH
+  (the usual install locations are tried on their own).
+
+- **Workspace members read the workspace's lock.** A member's `pyproject.toml`
+  with no `uv.lock` beside it takes the one next to the root `pyproject.toml`
+  that declares `[tool.uv.workspace]`.
+
+- **Dependencies written with several constraints or a marker are read.**
+  `django>=5,<5.2` and `tomli>=2.0; python_version < "3.11"` used to be
+  skipped by the parser; now they are checked, hovered and audited like any
+  other. uv's older `[tool.uv] dev-dependencies` list is read too.
+
 ## [0.2.2]
 
 ### Changed

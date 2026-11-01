@@ -561,3 +561,25 @@ test('auditDependencies: no deps means no network call', async () => {
     assert.deepEqual(await auditDependencies([], undefined, new OsvClient(http)), []);
     assert.equal(http.posts.length, 0);
 });
+
+test('auditDependencies: a range finding uses the whole specifier when given', async () => {
+    const vuln = {
+        id: 'GHSA-spec',
+        summary: 'affects < 2.1',
+        affected: [{ package: { ecosystem: 'PyPI', name: 'flask' }, ranges: [{ type: 'ECOSYSTEM', events: [{ introduced: '0' }, { fixed: '2.1.0' }] }] }],
+    } as any;
+    // ">=2.1,<3" admits no vulnerable version; read as ">=" + "" it would.
+    const excluded = await auditDependencies(
+        [{ packageName: 'flask', versionSpec: '', currentVersion: '', specifier: '>=2.1,<3' }],
+        undefined,
+        new OsvClient(new FakeHttp([['GHSA-spec']], { 'GHSA-spec': vuln })),
+    );
+    assert.equal(excluded.length, 0);
+    const permitted = await auditDependencies(
+        [{ packageName: 'flask', versionSpec: '', currentVersion: '', specifier: '>=2,<2.1' }],
+        undefined,
+        new OsvClient(new FakeHttp([['GHSA-spec']], { 'GHSA-spec': vuln })),
+    );
+    assert.equal(permitted.length, 1);
+    assert.equal(permitted[0].confidence, 'range');
+});

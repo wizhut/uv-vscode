@@ -1,13 +1,38 @@
 import * as TOML from '@iarna/toml';
 import { normalizePackageName } from './names';
 
-const PEP508_REGEX = /^([a-zA-Z0-9_][a-zA-Z0-9._\-]*(?:\[.*?\])?)\s*(?:(>=|<=|~=|==|!=|>|<|===)\s*([0-9][0-9a-zA-Z\.\*]*))?$/;
+// name[extras] (specifier,specifier...) ; marker
+// The specifier may be absent, a single constraint or a comma-separated list,
+// optionally in parentheses; a marker after `;` is accepted and ignored.
+const OPERATOR = '(?:===|==|!=|>=|<=|~=|>|<)';
+const VERSION = '[0-9][0-9a-zA-Z.*+!_\\-]*';
+const PEP508_REGEX = new RegExp(
+    `^([a-zA-Z0-9_][a-zA-Z0-9._\\-]*(?:\\[[^\\]]*\\])?)\\s*` +
+    `(?:\\(?\\s*(${OPERATOR}\\s*${VERSION}(?:\\s*,\\s*${OPERATOR}\\s*${VERSION})*)\\s*\\)?)?` +
+    `\\s*(?:;.*)?$`
+);
+const CONSTRAINT_REGEX = new RegExp(`^(${OPERATOR})\\s*(${VERSION})$`);
 
 export interface DepSpec {
     packageName: string;
     packageWithExtras: string;
+    // The whole version specifier as written, without spaces: ">=2.0,<3", "==1.4" or "".
+    specifier: string;
+    // The operator and version of a single-constraint specifier; both empty when
+    // the specifier is absent or has several constraints, since a rewrite of the
+    // version alone has no single place to go then.
     versionSpec: string;
     currentVersion: string;
+}
+
+// Where uv gets a dependency from instead of the default index — a
+// `[tool.uv.sources]` entry. Such a dependency is never checked against PyPI.
+export type DepSourceKind = 'git' | 'path' | 'url' | 'workspace' | 'index';
+
+export interface DepSource {
+    kind: DepSourceKind;
+    // The git URL, the path, the URL or the index name; empty for a workspace member.
+    detail: string;
 }
 
 export interface DepLocation extends DepSpec {
@@ -16,11 +41,16 @@ export interface DepLocation extends DepSpec {
     contentStart: number;
     contentEnd: number;
     section: string;
+    source?: DepSource;
 }
 
 export interface ParsedDocument {
     projectVersion?: string;
     deps: DepLocation[];
+    // The project's default index when it is not PyPI (`[[tool.uv.index]]` with
+    // `default = true`, or the legacy `tool.uv.index-url`): PyPI's versions say
+    // nothing about what such a project resolves.
+    defaultIndex?: string;
     error?: Error;
 }
 
@@ -36,11 +66,23 @@ export function parsePep508(spec: string): DepSpec | null {
     if (!m) {
         return null;
     }
+    const specifier = (m[2] ?? '').replace(/\s+/g, '');
+    const constraints = specifier ? specifier.split(',') : [];
+    let versionSpec = '';
+    let currentVersion = '';
+    if (constraints.length === 1) {
+        const c = constraints[0].match(CONSTRAINT_REGEX);
+        if (c) {
+            versionSpec = c[1];
+            currentVersion = c[2];
+        }
+    }
     return {
         packageName: m[1].replace(/\[.*?\]$/, ''),
         packageWithExtras: m[1],
-        versionSpec: m[2] || '',
-        currentVersion: m[3] || '',
+        specifier,
+        versionSpec,
+        currentVersion,
     };
 }
 
@@ -67,6 +109,10 @@ function locateString(lines: string[], target: string, used: Set<string>): { lin
     return null;
 }
 
+function isTable(value: unknown): value is Record<string, unknown> {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
 function collectListSection(value: unknown, section: string, out: { items: string[]; section: string }[]): void {
     if (Array.isArray(value)) {
         const strings = value.filter((v): v is string => typeof v === 'string');
@@ -77,12 +123,81 @@ function collectListSection(value: unknown, section: string, out: { items: strin
 }
 
 function collectGroupedSection(value: unknown, prefix: string, out: { items: string[]; section: string }[]): void {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    if (!isTable(value)) {
         return;
     }
-    for (const [group, list] of Object.entries(value as Record<string, unknown>)) {
+    for (const [group, list] of Object.entries(value)) {
         collectListSection(list, `${prefix}.${group}`, out);
     }
+}
+
+// One `[tool.uv.sources]` value: a table, or a list of tables each with a
+// marker. The first entry decides the kind; they are all non-PyPI anyway.
+function sourceOf(value: unknown): DepSource | undefined {
+    const entry = Array.isArray(value) ? value[0] : value;
+    if (!isTable(entry)) {
+        return undefined;
+    }
+    const text = (key: string): string => (typeof entry[key] === 'string' ? entry[key] as string : '');
+    if (entry.workspace === true) {
+        return { kind: 'workspace', detail: '' };
+    }
+    if (typeof entry.git === 'string') {
+        return { kind: 'git', detail: text('git') };
+    }
+    if (typeof entry.path === 'string') {
+        return { kind: 'path', detail: text('path') };
+    }
+    if (typeof entry.url === 'string') {
+        return { kind: 'url', detail: text('url') };
+    }
+    if (typeof entry.index === 'string') {
+        return { kind: 'index', detail: text('index') };
+    }
+    return undefined;
+}
+
+export function parseSources(uv: unknown): Map<string, DepSource> {
+    const sources = new Map<string, DepSource>();
+    if (!isTable(uv) || !isTable(uv.sources)) {
+        return sources;
+    }
+    for (const [name, value] of Object.entries(uv.sources)) {
+        const source = sourceOf(value);
+        if (source) {
+            sources.set(normalizePackageName(name), source);
+        }
+    }
+    return sources;
+}
+
+const PYPI_HOSTS = new Set(['pypi.org', 'www.pypi.org', 'files.pythonhosted.org']);
+
+function isPypiUrl(url: string): boolean {
+    try {
+        return PYPI_HOSTS.has(new URL(url).hostname.toLowerCase());
+    } catch {
+        return false;
+    }
+}
+
+// The default index uv resolves from, when it is not PyPI.
+export function parseDefaultIndex(uv: unknown): string | undefined {
+    if (!isTable(uv)) {
+        return undefined;
+    }
+    if (Array.isArray(uv.index)) {
+        for (const entry of uv.index) {
+            if (isTable(entry) && entry.default === true && typeof entry.url === 'string') {
+                return isPypiUrl(entry.url) ? undefined : entry.url;
+            }
+        }
+    }
+    if (typeof uv['index-url'] === 'string') {
+        const url = uv['index-url'] as string;
+        return isPypiUrl(url) ? undefined : url;
+    }
+    return undefined;
 }
 
 export function parseDocument(text: string): ParsedDocument {
@@ -93,10 +208,9 @@ export function parseDocument(text: string): ParsedDocument {
         return { deps: [], error: err as Error };
     }
 
-    const project = (data.project && typeof data.project === 'object' && !Array.isArray(data.project))
-        ? data.project as Record<string, unknown>
-        : undefined;
+    const project = isTable(data.project) ? data.project : undefined;
     const projectVersion = typeof project?.version === 'string' ? project.version : undefined;
+    const uv = isTable(data.tool) ? data.tool.uv : undefined;
 
     const sections: { items: string[]; section: string }[] = [];
     if (project) {
@@ -104,6 +218,12 @@ export function parseDocument(text: string): ParsedDocument {
         collectGroupedSection(project['optional-dependencies'], 'project.optional-dependencies', sections);
     }
     collectGroupedSection(data['dependency-groups'], 'dependency-groups', sections);
+    if (isTable(uv)) {
+        // uv's own dev list from before PEP 735; uv still reads it.
+        collectListSection(uv['dev-dependencies'], 'tool.uv.dev-dependencies', sections);
+    }
+    const sources = parseSources(uv);
+    const defaultIndex = parseDefaultIndex(uv);
 
     const lines = text.split(/\r?\n/);
     const used = new Set<string>();
@@ -119,6 +239,7 @@ export function parseDocument(text: string): ParsedDocument {
             if (!loc) {
                 continue;
             }
+            const source = sources.get(normalizePackageName(parsed.packageName));
             deps.push({
                 ...parsed,
                 raw,
@@ -126,20 +247,21 @@ export function parseDocument(text: string): ParsedDocument {
                 line: loc.line,
                 contentStart: loc.contentStart,
                 contentEnd: loc.contentEnd,
+                ...(source ? { source } : {}),
             });
         }
     }
 
-    return { projectVersion, deps };
+    return { projectVersion, deps, ...(defaultIndex ? { defaultIndex } : {}) };
 }
 
 export function buildSnapshot(parsed: ParsedDocument): SnapshotState {
     const dependencyVersions = new Map<string, string>();
     for (const dep of parsed.deps) {
-        if (!dep.currentVersion) {
+        if (!dep.specifier) {
             continue;
         }
-        dependencyVersions.set(`${dep.section}:${dep.packageName}`, `${dep.versionSpec}${dep.currentVersion}`);
+        dependencyVersions.set(`${dep.section}:${dep.packageName}`, dep.specifier);
     }
     return { projectVersion: parsed.projectVersion, dependencyVersions };
 }
