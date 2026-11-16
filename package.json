@@ -146,12 +146,17 @@
         "test": "node --test out/test/*.test.js"
     },
     "devDependencies": {
-        "@types/node": "^26.6.4",
+        "@types/node": "^26.6.6",
         "@types/vscode": "~1.125.0",
-        "@vscode/vsce": "^4.0.0",
+        "@vscode/vsce": "^4.1.1",
         "typescript": "^7.0.2"
     },
     "dependencies": {
         "@iarna/toml": "^2.2.5"
+    },
+    "overrides": {
+        "@vscode/vsce": {
+            "minimatch": "^11.0.8"
+        }
     }
 }
