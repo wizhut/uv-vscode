@@ -8,39 +8,47 @@ A VS Code extension for working with Python dependency files. Supports [uv](http
 
 ## Made by Wizhut.tech
 
-Practical UV is built by [Wizhut.tech](https://wizhut.tech): Mac apps, open-source developer tools and games, each one small and focused, plus [Wizhut Research](https://research.wizhut.tech/labs), where experiments are built as products you can use and their measurements are published beside them.
+Practical UV is built by [Wizhut.tech](https://wizhut.tech): code insights for teams, Mac apps, open-source developer tools and games, plus [Wizhut Research](https://research.wizhut.tech/labs), where experiments are built as products you can use and their measurements are published beside them. Everything is on [one page](https://wizhut.tech/products), and new releases are in [What's new](https://wizhut.tech/whats-new).
 
-**Apps**
+**For teams**
 
 | Product | What it does |
 |---|---|
-| **[EasyHomebrew](https://easyhomebrew.wizhut.tech)** | Supply-chain hygiene for your Mac. Every installed Homebrew package is checked against a live CVE database, a menu-bar agent watches for new advisories, and a complete native package manager sits underneath. macOS 14+, €10 once. |
-| **[Contain](https://wizhut.tech/contain)** | One window for the windows you already have open. Each one gets a tab, and letting it go puts it back at the exact position, size and screen it came from. macOS 13+, €6 once for three Macs, or on Setapp. |
-| **[WizLook](https://wizhut.tech/wizlook)** | Quick Look previews for the files your Mac leaves blank: press Space in the Finder on an Excalidraw drawing, a Jupyter notebook, a canvas or a JSON file and see what is inside, or open it read-only in the app. macOS 14+, €6 once. |
+| **[.Code](https://code.wizhut.tech)** | Insights for your code and the team behind it. Reads your GitHub, GitLab and Bitbucket history and says in plain words how the work is progressing, how maintainable the code is, who it rests on, and how the code AI writes holds up. Free for 7 days with no card; [plans](https://code.wizhut.tech/pricing) from €100 a month. |
+
+**Mac apps**
+
+| Product | What it does |
+|---|---|
+| **[EasyHomebrew](https://easyhomebrew.wizhut.tech)** | Supply-chain hygiene for your Mac. Every installed Homebrew package is checked for known vulnerabilities and for tampering, a menu-bar agent watches for new advisories, and a complete native package manager sits underneath. macOS 14+, €10 once, or on Setapp. |
+| **[Contain](https://wizhut.tech/contain)** | One window for the windows you already have open. Each one gets a tab, and letting it go puts it back at the exact position, size and screen it came from. macOS 13+, €6 once for one Mac, or on Setapp. |
+| **[WizLook](https://wizhut.tech/wizlook)** | Quick Look previews for the files your Mac leaves blank: press Space in the Finder on a Photoshop PSB, an Excalidraw drawing, a Jupyter notebook, a JSON file or source code and see what is inside. macOS 14+, €6 once for one Mac, or on Setapp. |
 
 **Open source**
 
 | Project | What it does |
 |---|---|
-| **[Practical UV](https://wizhut.tech/practical-uv)** | This extension, and its pip → uv conversion as a CLI: [`@wizhut_tech/practical-uv`](https://www.npmjs.com/package/@wizhut_tech/practical-uv). |
-| **[Kyori](https://wizhut.tech/kyori)** | String distance and similarity for JavaScript — the classic metrics, plus a ranking score built for autocomplete that folds case and accents and survives typos. [`@wizhut_tech/kyori`](https://www.npmjs.com/package/@wizhut_tech/kyori) |
-| **[WizJS](https://wizhut.tech/wizjs)** | Everyday JavaScript utilities without becoming another lodash — Python's itertools, functools and collections, ported to JS with zero runtime dependencies. [`@wizhut_tech/wizjs`](https://www.npmjs.com/package/@wizhut_tech/wizjs) |
+| **[Practical UV](https://wizhut.tech/practical-uv)** | This extension, and its pip → uv conversion [as a CLI](https://wizhut.tech/practical-uv#from-the-terminal): [`@wizhut_tech/practical-uv`](https://www.npmjs.com/package/@wizhut_tech/practical-uv). |
+| **[Kyori](https://wizhut.tech/kyori)** | String distance and similarity for JavaScript: the classic metrics, plus a ranking score built for autocomplete that folds case and accents and survives typos. [`@wizhut_tech/kyori`](https://www.npmjs.com/package/@wizhut_tech/kyori) |
+| **[WizJS](https://wizhut.tech/wizjs)** | Python's itertools, functools and collections for JavaScript, plus a fast ordered map, with zero runtime dependencies and without becoming another lodash. [`@wizhut_tech/wizjs`](https://www.npmjs.com/package/@wizhut_tech/wizjs) |
 | **[json2jsonl](https://wizhut.tech/json2jsonl)** | Turns one or many JSON files into a single JSON Lines output, so it pipes into whatever comes next. One static binary. |
-| **[trimmer](https://wizhut.tech/trimmer)** | Strips the leading and trailing whitespace from whatever it reads — the whole input, or every line on its own. One static binary. |
+| **[trimmer](https://wizhut.tech/trimmer)** | Strips the leading and trailing whitespace from whatever it reads: the whole input, or every line on its own. One static binary. |
 
 **Research**
 
 | Experiment | What it asks |
 |---|---|
+| **[JSSC](https://research.wizhut.tech/labs/jssc)** | Whether compressed JSON can still answer a query without being unpacked. An open draft of the format, with a [reference implementation in Go](https://github.com/wizhut/jssc-go-oss). |
 | **[Kyori](https://research.wizhut.tech/labs/kyori)** | How well a string score alone can order an autocomplete list, measured on real searches against the libraries applications already use. |
 | **[Promptivo](https://research.wizhut.tech/labs/promptivo)** | Whether an AI prompt's quality can be measured without asking a model to judge it, so the same prompt always gets the same score. [Free to use](https://promptivo.wizhut.tech). |
 
-**Games**
+**[Games](https://gaming.wizhut.tech)**
 
 | Game | What it is |
 |---|---|
 | **[Whokoban](https://gaming.wizhut.tech/whokoban)** | Sokoban for iPhone with one rule changed: filling every goal unlocks the exit, and Whoko still has to walk out through the warehouse he has just rearranged. |
-| **[Showcase](https://gaming.wizhut.tech/showcase)** | Every game you own on Steam, GOG, Epic Games, PlayStation, Xbox and Nintendo in one library on your Windows PC. Free. |
+| **[Whokoban Puzzles](https://gaming.wizhut.tech/whokoban/puzzles)** | Sokoban puzzles set like chess puzzles: park every crate and leave by the door in the fewest pushes there are. Thirty of them, free in your browser. |
+| **[Showcase](https://gaming.wizhut.tech/showcase)** | Every game you own on Steam, GOG, Epic Games, PlayStation and Nintendo in one library on your Windows PC or your Mac. Free. |
 
 ## Features
 
@@ -153,7 +161,7 @@ Turn on `uv.scripts.autoSelectInterpreter` to have that happen whenever a script
 
 ### 🔗 Links to PyPI
 
-Ctrl/Cmd+click a dependency's name in `pyproject.toml`, a requirements file or a script's metadata — or a package's name in `uv.lock` — to open its PyPI page. Packages uv takes from git, a path or another index get no link. `uv.lock` (and a script's `*.py.lock`) is highlighted as TOML.
+Ctrl/Cmd+click a dependency's name in `pyproject.toml`, a requirements file or a script's metadata — or a package's name in `uv.lock` — to open its PyPI page. Packages uv takes from git, a path or another index get no link. `uv.lock` (and a script's own lock) is highlighted as TOML.
 
 ### 🤖 Agent-Mode Tools
 
@@ -253,7 +261,7 @@ Each entry is read as a PEP 508 requirement: extras, a single constraint or seve
 
 In `requirements.txt` (and the variants listed above), each line is parsed as a PEP 508 requirement.
 
-In a Python file, the first `# /// script` block (PEP 723) is read: its `dependencies` list, and its own `[tool.uv.sources]` and `[[tool.uv.index]]`. Its lock is `<script>.py.lock` beside it.
+In a Python file, the first `# /// script` block (PEP 723) is read: its `dependencies` list, and its own `[tool.uv.sources]` and `[[tool.uv.index]]`. Its lock is the script's file name plus `.lock`, beside it (`run.py.lock`).
 
 ## Requirements
 
