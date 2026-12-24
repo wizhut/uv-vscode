@@ -669,6 +669,19 @@ export function resolveVersion(dep: AuditTarget, lock?: Map<string, string>): st
     return undefined;
 }
 
+// The dependencies with no exact version, once each: only their declared range
+// can be held against an advisory, so "nothing found" says less about them.
+export function unresolvedNames(deps: AuditTarget[], lock?: Map<string, string>): string[] {
+    const names = new Map<string, string>();
+    for (const dep of deps) {
+        const key = normalizePackageName(dep.packageName);
+        if (!resolveVersion(dep, lock) && !names.has(key)) {
+            names.set(key, dep.packageName);
+        }
+    }
+    return [...names.values()];
+}
+
 // The lowest fix that actually moves the dependency forward.
 function pickRecommendedFix(fixedVersions: string[], resolvedVersion?: string): string | undefined {
     const resolved = resolvedVersion ? parseVersion(resolvedVersion) : null;

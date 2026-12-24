@@ -4,7 +4,7 @@
 
 # Practical UV
 
-A VS Code extension for working with Python dependency files. Supports both [uv](https://github.com/astral-sh/uv) / PEP 621 `pyproject.toml` and pip's `requirements.txt`. Provides TOML syntax highlighting, dependency version management via PyPI, known-vulnerability detection via the OSV advisory database, project version bumping, and a one-click move from pip to uv — which is also a command-line tool, [`@wizhut_tech/practical-uv`](https://www.npmjs.com/package/@wizhut_tech/practical-uv), for any terminal.
+A VS Code extension for working with Python dependency files. Supports [uv](https://github.com/astral-sh/uv) / PEP 621 `pyproject.toml`, pip's `requirements.txt` and PEP 723 scripts' inline metadata. Provides TOML syntax highlighting (`uv.lock` included), dependency version management via PyPI judged by `uv.lock`, links to PyPI, uv's commands in the palette and the context menu, tools for Copilot's agent mode, known-vulnerability detection via the OSV advisory database, project version bumping, and a one-click move from pip to uv — which is also a command-line tool, [`@wizhut_tech/practical-uv`](https://www.npmjs.com/package/@wizhut_tech/practical-uv), for any terminal.
 
 ## Made by Wizhut.tech
 
@@ -126,6 +126,49 @@ Click the lightbulb (or press `Cmd+.` / `Ctrl+.`) on a flagged dependency. A dep
 
 When a `pyproject.toml` is opened or saved, and whenever `uv.lock` changes, the extension runs `uv lock --check` — uv's own answer to whether the lockfile still matches the project, never writing anything — and warns on the `[project]` line when it does not, with **Run uv sync** as the quick fix. The save-time "Run uv sync now?" prompt follows the same verdict, so it appears exactly when the lock is out of date. Needs `uv` on the PATH or `uv.executable`; `uv.lockCheck` turns it off.
 
+### 📜 PEP 723 Scripts
+
+A Python file with inline script metadata gets the same treatment as a `pyproject.toml`:
+
+```python
+# /// script
+# requires-python = ">=3.12"
+# dependencies = [
+#   "requests<3",
+#   "rich",
+# ]
+# ///
+```
+
+Outdated warnings (judged against the script's own `run.py.lock` when `uv lock --script` has written one), the hover, quick fixes — the Python version one on `requires-python` included —, the security check and the dependency dashboard all work inside the block. A script with a lock gets the lockfile check too, with **Run uv lock --script** as its fix. From the command palette, or the `uv` submenu on a `.py` file:
+
+| Command | Runs |
+|---------|------|
+| `UV: Run Script` | `uv run <script>` (`uv run --script <script>` when it has no `.py` extension) |
+| `UV: Add Script Dependency (PEP 723)` | `uv add --script <script> <packages>` |
+| `UV: Lock Script` | `uv lock --script <script>` |
+| `UV: Use Script's Environment as Interpreter` | `uv sync --script`, then `uv python find --script`, and hands the interpreter to the Python extension |
+
+Turn on `uv.scripts.autoSelectInterpreter` to have that happen whenever a script comes to the front — once per script, again when its metadata changes. `uv sync --script` installs the script's dependencies into uv's cache and updates its lock, if it has one.
+
+### 🔗 Links to PyPI
+
+Ctrl/Cmd+click a dependency's name in `pyproject.toml`, a requirements file or a script's metadata — or a package's name in `uv.lock` — to open its PyPI page. Packages uv takes from git, a path or another index get no link. `uv.lock` (and a script's `*.py.lock`) is highlighted as TOML.
+
+### 🤖 Agent-Mode Tools
+
+In Copilot Chat's agent mode, or any chat that uses VS Code's language-model tools, the extension adds five tools:
+
+| Tool | What it does |
+|------|--------------|
+| `#uvDependencies` | Every dependency with its declared constraint, the version in `uv.lock`, the latest on PyPI and the verdict. Read-only. |
+| `#uvSecurity` | The OSV advisory check, with CVE ids, severities and fixing versions. Asks first unless `uv.security.enabled` is on. |
+| `#uvAdd` | `uv add` (or `uv add --script`), to the project, the dev group, a group or an extra. |
+| `#uvRemove` | `uv remove`, from every section that declares the package unless told which. |
+| `#uvSync` | `uv sync`, optionally with groups, extras, `--no-dev`, `--upgrade-package` or `--upgrade`. |
+
+The three that change the project show the exact `uv` command and wait for your confirmation, then give the agent uv's output.
+
 ### 📋 Version Selection
 
 Choose from all available versions on PyPI via a quick pick menu.
@@ -161,13 +204,28 @@ Run **UV: Show Dependencies** from the command palette to open an interactive we
 
 ### 🖥️ UV Commands
 
-Run common `uv` commands directly from the command palette (`Cmd+Shift+P`):
+Run `uv` from the command palette (`Cmd+Shift+P`), or from the **uv** submenu when you right-click a `pyproject.toml`, a `.py` file or a folder. A project's commands run in that project's directory:
 
 | Command | Description |
 |---------|-------------|
 | `UV: Sync` | Run `uv sync` |
-| `UV: Add` | Add a package via `uv add` |
+| `UV: Sync with Groups or Extras…` | Pick groups and extras the project declares, or `--all-groups`, `--all-extras`, `--no-dev`, `--upgrade` |
+| `UV: Activate Virtual Environment` | A terminal in the project with `.venv` activated, for bash, zsh, fish, csh, nu, PowerShell or cmd |
+| `UV: Add Dependency…` | `uv add` to the project, the dev group, a group or an extra you pick |
+| `UV: Add Dev Dependency` | `uv add --dev` |
+| `UV: Remove Dependency…` | Pick from what the file declares; `uv remove` from the section each is in |
+| `UV: Lock` | Run `uv lock` |
+| `UV: Upgrade All Packages (uv sync --upgrade)` | Move every package to the newest version its constraint allows |
 | `UV: Run` | Run a command via `uv run` |
+| `UV: Initialize Project` | `uv init --app --no-package`, `--package`, `--lib` or `--bare` |
+| `UV: Create Virtual Environment` | Run `uv venv` |
+| `UV: Install Python Version` | `uv python install <version>` |
+| `UV: Pin Python Version (.python-version)` | `uv python pin <version>` |
+| `UV: Run Tool (uvx)` | Run a tool in a throwaway environment |
+| `UV: Install Tool (uv tool install)` | Install a tool for every shell |
+| `UV: Clean or Prune Cache` | `uv cache prune` or `uv cache clean` |
+| `UV: Search PyPI` | Open a package's PyPI page, or PyPI's search |
+| `UV: Install uv` | Astral's installer (or Homebrew / winget), after showing the command |
 | `UV: Show Dependencies` | Open the dependency dashboard |
 | `UV: Check Dependencies for Security Advisories` | Run a one-off OSV check on the active file, regardless of `uv.security.enabled` |
 | `UV: Convert requirements.txt to uv project` | Run `uv init --bare` (if needed) and `uv add -r <file>`, or `uv add --dev -r <file>` for development requirements &mdash; only shown when a requirements file is active |
@@ -176,7 +234,8 @@ Run common `uv` commands directly from the command palette (`Cmd+Shift+P`):
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `uv.lockCheck` | `true` | Run `uv lock --check` when a `pyproject.toml` is opened or saved and when `uv.lock` changes, and warn when the lockfile is out of date. Never writes anything. |
+| `uv.lockCheck` | `true` | Run `uv lock --check` when a `pyproject.toml` (or a PEP 723 script with a lock) is opened or saved and when its lock changes, and warn when the lockfile is out of date. Never writes anything. |
+| `uv.scripts.autoSelectInterpreter` | `false` | When a PEP 723 script comes to the front, prepare its environment with `uv sync --script` and point the Python extension at it. |
 | `uv.executable` | `uv` | The `uv` binary the lockfile check runs. When it is not found, `~/.local/bin/uv`, `~/.cargo/bin/uv`, `/opt/homebrew/bin/uv` and `/usr/local/bin/uv` are tried; terminal commands always use the shell's own `uv`. |
 | `uv.security.enabled` | `false` | Check declared dependencies against the OSV advisory database and report known vulnerabilities as diagnostics. Sends dependency names and versions to `api.osv.dev`. |
 | `uv.security.includeRangeFindings` | `false` | Also report advisories that a dependency's declared range *permits* but that its resolved version may not have. Requires `uv.security.enabled`. |
@@ -193,6 +252,8 @@ In `pyproject.toml`, dependencies are parsed using a real TOML parser ([`@iarna/
 Each entry is read as a PEP 508 requirement: extras, a single constraint or several (`>=5,<5.2`), and an environment marker after `;`. `[tool.uv.sources]` tells which dependencies uv takes from git, a path, a URL, a workspace member or a named index, and `[[tool.uv.index]]` (or the legacy `tool.uv.index-url`) whether the default index is PyPI at all.
 
 In `requirements.txt` (and the variants listed above), each line is parsed as a PEP 508 requirement.
+
+In a Python file, the first `# /// script` block (PEP 723) is read: its `dependencies` list, and its own `[tool.uv.sources]` and `[[tool.uv.index]]`. Its lock is `<script>.py.lock` beside it.
 
 ## Requirements
 

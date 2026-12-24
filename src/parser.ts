@@ -51,6 +51,10 @@ export interface ParsedDocument {
     // `default = true`, or the legacy `tool.uv.index-url`): PyPI's versions say
     // nothing about what such a project resolves.
     defaultIndex?: string;
+    // Every dependency group and extra the file declares, in its order — a
+    // group that is empty or only includes others has no entry in `deps`.
+    groups?: string[];
+    extras?: string[];
     error?: Error;
 }
 
@@ -109,11 +113,11 @@ function locateString(lines: string[], target: string, used: Set<string>): { lin
     return null;
 }
 
-function isTable(value: unknown): value is Record<string, unknown> {
+export function isTable(value: unknown): value is Record<string, unknown> {
     return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
-function collectListSection(value: unknown, section: string, out: { items: string[]; section: string }[]): void {
+export function collectListSection(value: unknown, section: string, out: DepSection[]): void {
     if (Array.isArray(value)) {
         const strings = value.filter((v): v is string => typeof v === 'string');
         if (strings.length > 0) {
@@ -122,13 +126,17 @@ function collectListSection(value: unknown, section: string, out: { items: strin
     }
 }
 
-function collectGroupedSection(value: unknown, prefix: string, out: { items: string[]; section: string }[]): void {
+function collectGroupedSection(value: unknown, prefix: string, out: DepSection[]): void {
     if (!isTable(value)) {
         return;
     }
     for (const [group, list] of Object.entries(value)) {
         collectListSection(list, `${prefix}.${group}`, out);
     }
+}
+
+function listNames(value: unknown): string[] {
+    return isTable(value) ? Object.keys(value).filter(name => Array.isArray(value[name])) : [];
 }
 
 // One `[tool.uv.sources]` value: a table, or a list of tables each with a
@@ -200,31 +208,15 @@ export function parseDefaultIndex(uv: unknown): string | undefined {
     return undefined;
 }
 
-export function parseDocument(text: string): ParsedDocument {
-    let data: TOML.JsonMap;
-    try {
-        data = TOML.parse(text);
-    } catch (err) {
-        return { deps: [], error: err as Error };
-    }
+export interface DepSection {
+    items: string[];
+    section: string;
+}
 
-    const project = isTable(data.project) ? data.project : undefined;
-    const projectVersion = typeof project?.version === 'string' ? project.version : undefined;
-    const uv = isTable(data.tool) ? data.tool.uv : undefined;
-
-    const sections: { items: string[]; section: string }[] = [];
-    if (project) {
-        collectListSection(project.dependencies, 'project.dependencies', sections);
-        collectGroupedSection(project['optional-dependencies'], 'project.optional-dependencies', sections);
-    }
-    collectGroupedSection(data['dependency-groups'], 'dependency-groups', sections);
-    if (isTable(uv)) {
-        // uv's own dev list from before PEP 735; uv still reads it.
-        collectListSection(uv['dev-dependencies'], 'tool.uv.dev-dependencies', sections);
-    }
-    const sources = parseSources(uv);
-    const defaultIndex = parseDefaultIndex(uv);
-
+// Maps each declared requirement string back to where it is written in `text`,
+// in the order of `sections`. A string that occurs twice is matched to its
+// occurrences in turn.
+export function locateDeps(text: string, sections: DepSection[], sources: Map<string, DepSource>): DepLocation[] {
     const lines = text.split(/\r?\n/);
     const used = new Set<string>();
     const deps: DepLocation[] = [];
@@ -251,8 +243,43 @@ export function parseDocument(text: string): ParsedDocument {
             });
         }
     }
+    return deps;
+}
 
-    return { projectVersion, deps, ...(defaultIndex ? { defaultIndex } : {}) };
+export function parseDocument(text: string): ParsedDocument {
+    let data: TOML.JsonMap;
+    try {
+        data = TOML.parse(text);
+    } catch (err) {
+        return { deps: [], error: err as Error };
+    }
+
+    const project = isTable(data.project) ? data.project : undefined;
+    const projectVersion = typeof project?.version === 'string' ? project.version : undefined;
+    const uv = isTable(data.tool) ? data.tool.uv : undefined;
+
+    const sections: DepSection[] = [];
+    if (project) {
+        collectListSection(project.dependencies, 'project.dependencies', sections);
+        collectGroupedSection(project['optional-dependencies'], 'project.optional-dependencies', sections);
+    }
+    collectGroupedSection(data['dependency-groups'], 'dependency-groups', sections);
+    if (isTable(uv)) {
+        // uv's own dev list from before PEP 735; uv still reads it.
+        collectListSection(uv['dev-dependencies'], 'tool.uv.dev-dependencies', sections);
+    }
+    const sources = parseSources(uv);
+    const defaultIndex = parseDefaultIndex(uv);
+
+    const deps = locateDeps(text, sections, sources);
+
+    return {
+        projectVersion,
+        deps,
+        groups: listNames(data['dependency-groups']),
+        extras: listNames(project?.['optional-dependencies']),
+        ...(defaultIndex ? { defaultIndex } : {}),
+    };
 }
 
 export function buildSnapshot(parsed: ParsedDocument): SnapshotState {

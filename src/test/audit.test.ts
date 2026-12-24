@@ -17,6 +17,7 @@ import {
     severityOf,
     cvssVectorOf,
     resolveVersion,
+    unresolvedNames,
     auditDependencies,
     dedupeFindings,
     OsvClient,
@@ -582,4 +583,10 @@ test('auditDependencies: a range finding uses the whole specifier when given', a
     );
     assert.equal(permitted.length, 1);
     assert.equal(permitted[0].confidence, 'range');
+});
+
+test('unresolvedNames: dependencies with neither a lock entry nor a pin, once each', () => {
+    const dep = (packageName: string, versionSpec: string, currentVersion: string) => ({ packageName, versionSpec, currentVersion });
+    const deps = [dep('Django', '>=', '2.0'), dep('django', '>=', '2.0'), dep('six', '==', '1.16.0'), dep('rich', '', ''), dep('attrs', '==', '23.*')];
+    assert.deepEqual(unresolvedNames(deps, new Map([['rich', '13.0.0']])), ['Django', 'attrs']);
 });

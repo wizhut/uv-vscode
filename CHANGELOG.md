@@ -60,6 +60,80 @@ git history for details.
   skipped by the parser; now they are checked, hovered and audited like any
   other. uv's older `[tool.uv] dev-dependencies` list is read too.
 
+- **PEP 723 scripts.** A Python file with inline script metadata
+  (`# /// script` … `# ///`) gets what a `pyproject.toml` gets: outdated
+  warnings judged against its own `<script>.py.lock` when there is one, the
+  hover, the quick fixes, the security check and the dependency dashboard.
+  New commands work on the script in its own directory: **UV: Run Script**
+  (`uv run`), **UV: Add Script Dependency** (`uv add --script`), **UV: Lock
+  Script** (`uv lock --script`), and **UV: Use Script's Environment as
+  Interpreter**, which runs `uv sync --script`, asks `uv python find
+  --script` for the interpreter and hands it to the Python extension. With
+  `uv.scripts.autoSelectInterpreter` on (it is off by default), that happens
+  by itself when a script comes to the front, again when its metadata
+  changes, and switching between prepared scripts switches the interpreter.
+  A script that has a lock is checked with `uv lock --check --script` like a
+  project, with **Run uv lock --script** as the fix and a prompt on save, and
+  the **Python version** quick fix works on its `requires-python` line.
+
+- **Links to PyPI.** Ctrl/Cmd+click a dependency's name in `pyproject.toml`,
+  a requirements file or a script's metadata, or a package's name in
+  `uv.lock`, to open its PyPI page. Packages that do not come from PyPI get no
+  link.
+
+- **`uv.lock` is highlighted as TOML**, and so is a script's lock.
+
+- **More of uv from the command palette.** **Add Dependency…** now asks where
+  to: the project, the dev group, a group or extra the project already has,
+  or a new one. Alongside it are **Add Dev Dependency**, **Remove
+  Dependency…** (pick from what the file declares; each goes out of the
+  section it is in), **Search PyPI**, **Initialize Project** (`uv init` as an
+  app, a packaged app, a library or a bare `pyproject.toml`), **Lock**,
+  **Upgrade All Packages** (`uv sync --upgrade`), **Create Virtual
+  Environment**, **Clean or Prune Cache**, **Install Python Version**, **Pin
+  Python Version**, **Run Tool (uvx)** and **Install Tool**. **Sync with
+  Groups or Extras…** picks from the groups and extras the project declares
+  (and `--all-groups`, `--all-extras`, `--no-dev`, `--upgrade`), and
+  **Activate Virtual Environment** opens a terminal in the project with its
+  `.venv` activated for the shell VS Code uses — bash, zsh, fish, csh, nu,
+  PowerShell or cmd. Commands for a
+  project run in that project's directory, in a `uv` terminal of its own,
+  rather than wherever the last terminal happened to be. A requirement typed
+  with shell syntax in it is refused before anything reaches a terminal, and
+  so is a file, group or extra name that carries some. Adding and removing
+  save the file first, since uv edits the one on disk.
+
+- **A `uv` submenu** in the explorer's and the editor's context menus: project
+  commands on `pyproject.toml`, script commands on `.py` files, **Initialize
+  Project** on folders.
+
+- **Installing uv.** **UV: Install uv** runs Astral's installer (or Homebrew
+  on macOS, winget on Windows) in a terminal, after showing the exact
+  command. When a project has a `uv.lock` but `uv` cannot be found, the
+  extension offers it once — with **Set its path…** and **Don't ask again**
+  beside it.
+
+- **Agent-mode tools.** In Copilot Chat's agent mode (or any chat that uses
+  VS Code's language-model tools), `#uvDependencies` reports every dependency
+  with its declared, locked and latest versions and the verdict,
+  `#uvSecurity` runs the OSV check, and `#uvAdd`, `#uvRemove` and `#uvSync`
+  (with groups and extras) change the project through uv. The last three show the exact `uv` command
+  and wait for your confirmation, then give the agent uv's output. The
+  security tool also asks first unless `uv.security.enabled` is on, since it
+  sends dependency names and versions to `api.osv.dev`.
+
+### Fixed
+
+- The hover no longer turns text from the file into links that can run editor
+  commands.
+
+- Choosing a Python version from the quick fix on a `requires-python` line
+  no longer drops a comment after it.
+
+- The internal commands behind the quick fixes (**Upgrade Version**,
+  **Select Version to Upgrade To**, **Select Python Version**) no longer show
+  up in the command palette, where they did nothing.
+
 ## [0.2.2]
 
 ### Changed
